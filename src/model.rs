@@ -30,12 +30,24 @@ pub enum ComparisonMode {
 }
 
 impl ComparisonMode {
+    /// Single-letter tag used by the header and status bar.
+    pub fn letter(self) -> &'static str {
+        match self {
+            ComparisonMode::WorkingVsHead => "A",
+            ComparisonMode::StagedVsHead => "B",
+            ComparisonMode::StagedVsWorking => "C",
+            ComparisonMode::CommitVsHead => "D",
+        }
+    }
+
+    /// Human-readable pairing in 原始侧 → 变更侧 order, matching the left and
+    /// right diff panes.
     pub fn label(self) -> &'static str {
         match self {
-            ComparisonMode::WorkingVsHead => "工作区↔HEAD",
-            ComparisonMode::StagedVsHead => "暂存区↔HEAD",
-            ComparisonMode::StagedVsWorking => "暂存区↔工作区",
-            ComparisonMode::CommitVsHead => "commit↔HEAD",
+            ComparisonMode::WorkingVsHead => "HEAD → 工作区",
+            ComparisonMode::StagedVsHead => "HEAD → 暂存区",
+            ComparisonMode::StagedVsWorking => "暂存区 → 工作区",
+            ComparisonMode::CommitVsHead => "commit → HEAD",
         }
     }
 }

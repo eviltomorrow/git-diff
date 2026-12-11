@@ -44,7 +44,11 @@ pub fn wrap_root(children: Vec<TreeNode>, name: String) -> TreeNode {
     let mut deleted = 0u64;
     for child in &children {
         match child {
-            TreeNode::Dir { added: a, deleted: d, .. } => {
+            TreeNode::Dir {
+                added: a,
+                deleted: d,
+                ..
+            } => {
                 added += a;
                 deleted += d;
             }
@@ -91,13 +95,23 @@ fn insert_file(nodes: &mut Vec<TreeNode>, path: &str, file: ChangedFile) {
 /// Fill each Dir's `added`/`deleted` with the subtree sums.
 fn aggregate(nodes: &mut [TreeNode]) {
     for node in nodes.iter_mut() {
-        if let TreeNode::Dir { children, added, deleted, .. } = node {
+        if let TreeNode::Dir {
+            children,
+            added,
+            deleted,
+            ..
+        } = node
+        {
             aggregate(children);
             let mut a = 0u64;
             let mut d = 0u64;
             for child in children.iter() {
                 match child {
-                    TreeNode::Dir { added: ca, deleted: cd, .. } => {
+                    TreeNode::Dir {
+                        added: ca,
+                        deleted: cd,
+                        ..
+                    } => {
                         a += ca;
                         d += cd;
                     }
@@ -133,9 +147,7 @@ fn sort_tree(nodes: &mut [TreeNode], sort: SortMode) {
             SortMode::Status => status_rank(fa.status)
                 .cmp(&status_rank(fb.status))
                 .then_with(|| fa.path.cmp(&fb.path)),
-            SortMode::Added => fb.added
-                .cmp(&fa.added)
-                .then_with(|| fa.path.cmp(&fb.path)),
+            SortMode::Added => fb.added.cmp(&fa.added).then_with(|| fa.path.cmp(&fb.path)),
         },
     });
     for node in nodes.iter_mut() {
@@ -190,7 +202,12 @@ fn walk(
             format!("{}{}", prefix, connector)
         };
         match node {
-            TreeNode::Dir { name, children, added, deleted } => {
+            TreeNode::Dir {
+                name,
+                children,
+                added,
+                deleted,
+            } => {
                 let path = if path_prefix.is_empty() {
                     name.clone()
                 } else {
@@ -249,10 +266,7 @@ fn collect_dirs(nodes: &[TreeNode], prefix: &str, out: &mut Vec<String>) {
 /// Rows for a filtered view: keeps files matching `pred` and keeps any
 /// directory that has a matching descendant (empty dirs are hidden). Guide
 /// lines are recomputed over the surviving siblings.
-pub fn filtered_rows(
-    nodes: &[TreeNode],
-    pred: &dyn Fn(&ChangedFile) -> bool,
-) -> Vec<VisibleRow> {
+pub fn filtered_rows(nodes: &[TreeNode], pred: &dyn Fn(&ChangedFile) -> bool) -> Vec<VisibleRow> {
     fn keep_any(nodes: &[TreeNode], pred: &dyn Fn(&ChangedFile) -> bool) -> bool {
         nodes.iter().any(|n| match n {
             TreeNode::Dir { children, .. } => keep_any(children, pred),
@@ -286,7 +300,12 @@ pub fn filtered_rows(
                 format!("{}{}", prefix, connector)
             };
             match node {
-                TreeNode::Dir { name, children, added, deleted } => {
+                TreeNode::Dir {
+                    name,
+                    children,
+                    added,
+                    deleted,
+                } => {
                     let path = if path_prefix.is_empty() {
                         name.clone()
                     } else {
@@ -376,7 +395,10 @@ mod tests {
 
     #[test]
     fn visible_rows_respect_collapse() {
-        let files = vec![f(Status::Modified, "src/a.rs"), f(Status::Modified, "src/b.rs")];
+        let files = vec![
+            f(Status::Modified, "src/a.rs"),
+            f(Status::Modified, "src/b.rs"),
+        ];
         let tree = build_tree(&files, SortMode::Path);
         let mut collapsed = HashSet::new();
         let rows = visible_rows(&tree, &collapsed);
@@ -390,7 +412,11 @@ mod tests {
 
     #[test]
     fn counts_all_files() {
-        let files = vec![f(Status::Modified, "src/a.rs"), f(Status::Modified, "src/b.rs"), f(Status::Added, "c.rs")];
+        let files = vec![
+            f(Status::Modified, "src/a.rs"),
+            f(Status::Modified, "src/b.rs"),
+            f(Status::Added, "c.rs"),
+        ];
         let tree = build_tree(&files, SortMode::Path);
         assert_eq!(count_changed(&tree), 3);
     }
@@ -403,7 +429,12 @@ mod tests {
         ];
         let tree = build_tree(&files, SortMode::Path);
         match &tree[0] {
-            TreeNode::Dir { name, added, deleted, .. } => {
+            TreeNode::Dir {
+                name,
+                added,
+                deleted,
+                ..
+            } => {
                 assert_eq!(name, "src");
                 assert_eq!(*added, 2);
                 assert_eq!(*deleted, 0);
@@ -448,7 +479,10 @@ mod tests {
 
     #[test]
     fn all_dir_paths_lists_every_dir() {
-        let files = vec![f(Status::Modified, "src/a.rs"), f(Status::Modified, "src/deep/b.rs")];
+        let files = vec![
+            f(Status::Modified, "src/a.rs"),
+            f(Status::Modified, "src/deep/b.rs"),
+        ];
         let tree = build_tree(&files, SortMode::Path);
         assert_eq!(all_dir_paths(&tree), vec!["src", "src/deep"]);
     }

@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use git_diff::controller::Focus;
 use git_diff::git::{GitFacade, GitRunner};
 use git_diff::tui::App;
@@ -71,7 +69,10 @@ fn setup_with_diff() -> (App<'static>, Terminal<TestBackend>) {
     let (mut app, mut terminal) = setup();
     app.handle_key(key(KeyCode::Down));
     draw(&mut app, &mut terminal);
-    assert!(app.ctrl().diff_rows.len() >= 30, "fixture must produce a tall diff");
+    assert!(
+        app.ctrl().diff_rows.len() >= 30,
+        "fixture must produce a tall diff"
+    );
     (app, terminal)
 }
 

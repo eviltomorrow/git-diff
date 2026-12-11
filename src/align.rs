@@ -75,11 +75,13 @@ fn to_lines(content: Option<&[u8]>) -> Vec<String> {
     }
 }
 
-/// Strips trailing whitespace from every line without changing the line
-/// count, so diff ops still index into the original line arrays.
-fn trim_end_all(text: &str) -> String {
+/// Removes whitespace from every line without changing the line count, so
+/// diff ops still index into the original line arrays. This mirrors `git diff
+/// -w`: indentation and inner whitespace differences are ignored, while the
+/// original line text is still used for display.
+fn strip_whitespace_all(text: &str) -> String {
     text.lines()
-        .map(|l| l.trim_end_matches([' ', '\t']))
+        .map(|l| l.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -97,8 +99,16 @@ pub fn align_rows(
     let new_text = to_text(changed);
     let old_lines = to_lines(original);
     let new_lines = to_lines(changed);
-    let diff_text_old = if ignore_whitespace { trim_end_all(&old_text) } else { old_text.clone() };
-    let diff_text_new = if ignore_whitespace { trim_end_all(&new_text) } else { new_text.clone() };
+    let diff_text_old = if ignore_whitespace {
+        strip_whitespace_all(&old_text)
+    } else {
+        old_text.clone()
+    };
+    let diff_text_new = if ignore_whitespace {
+        strip_whitespace_all(&new_text)
+    } else {
+        new_text.clone()
+    };
     let diff = TextDiff::from_lines(&diff_text_old, &diff_text_new);
     let mut rows = Vec::new();
     let mut old_num: u64 = 0;
@@ -107,103 +117,102 @@ pub fn align_rows(
         let old_range = op.old_range();
         let new_range = op.new_range();
         match op.tag() {
-                DiffTag::Equal => {
-                    for (o, n) in old_lines[old_range].iter().zip(&new_lines[new_range]) {
-                        old_num += 1;
-                        new_num += 1;
-                        rows.push(AlignedRow {
-                            original: Some(Cell {
-                                num: old_num,
-                                text: o.clone(),
-                                kind: LineKind::Equal,
-                                inline: None,
-                            }),
-                            changed: Some(Cell {
-                                num: new_num,
-                                text: n.clone(),
-                                kind: LineKind::Equal,
-                                inline: None,
-                            }),
-                        });
-                    }
+            DiffTag::Equal => {
+                for (o, n) in old_lines[old_range].iter().zip(&new_lines[new_range]) {
+                    old_num += 1;
+                    new_num += 1;
+                    rows.push(AlignedRow {
+                        original: Some(Cell {
+                            num: old_num,
+                            text: o.clone(),
+                            kind: LineKind::Equal,
+                            inline: None,
+                        }),
+                        changed: Some(Cell {
+                            num: new_num,
+                            text: n.clone(),
+                            kind: LineKind::Equal,
+                            inline: None,
+                        }),
+                    });
                 }
-                DiffTag::Delete => {
-                    for o in &old_lines[old_range] {
-                        old_num += 1;
-                        rows.push(AlignedRow {
-                            original: Some(Cell {
-                                num: old_num,
-                                text: o.clone(),
-                                kind: LineKind::Delete,
-                                inline: None,
-                            }),
-                            changed: None,
-                        });
-                    }
+            }
+            DiffTag::Delete => {
+                for o in &old_lines[old_range] {
+                    old_num += 1;
+                    rows.push(AlignedRow {
+                        original: Some(Cell {
+                            num: old_num,
+                            text: o.clone(),
+                            kind: LineKind::Delete,
+                            inline: None,
+                        }),
+                        changed: None,
+                    });
                 }
-                DiffTag::Insert => {
-                    for n in &new_lines[new_range] {
-                        new_num += 1;
-                        rows.push(AlignedRow {
-                            original: None,
-                            changed: Some(Cell {
-                                num: new_num,
-                                text: n.clone(),
-                                kind: LineKind::Insert,
-                                inline: None,
-                            }),
-                        });
-                    }
+            }
+            DiffTag::Insert => {
+                for n in &new_lines[new_range] {
+                    new_num += 1;
+                    rows.push(AlignedRow {
+                        original: None,
+                        changed: Some(Cell {
+                            num: new_num,
+                            text: n.clone(),
+                            kind: LineKind::Insert,
+                            inline: None,
+                        }),
+                    });
                 }
-DiffTag::Replace => {
-                    let old_slice = &old_lines[old_range];
-                    let new_slice = &new_lines[new_range];
-                    let pairs = old_slice.len().min(new_slice.len());
-                    for k in 0..pairs {
-                        old_num += 1;
-                        new_num += 1;
-                        let (old_inline, new_inline) =
-                            inline_fragments(&old_slice[k], &new_slice[k]);
-                        rows.push(AlignedRow {
-                            original: Some(Cell {
-                                num: old_num,
-                                text: old_slice[k].clone(),
-                                kind: LineKind::Delete,
-                                inline: old_inline,
-                            }),
-                            changed: Some(Cell {
-                                num: new_num,
-                                text: new_slice[k].clone(),
-                                kind: LineKind::Insert,
-                                inline: new_inline,
-                            }),
-                        });
-                    }
-                    for o in &old_slice[pairs..] {
-                        old_num += 1;
-                        rows.push(AlignedRow {
-                            original: Some(Cell {
-                                num: old_num,
-                                text: o.clone(),
-                                kind: LineKind::Delete,
-                                inline: None,
-                            }),
-                            changed: None,
-                        });
-                    }
-                    for n in &new_slice[pairs..] {
-                        new_num += 1;
-                        rows.push(AlignedRow {
-                            original: None,
-                            changed: Some(Cell {
-                                num: new_num,
-                                text: n.clone(),
-                                kind: LineKind::Insert,
-                                inline: None,
-                            }),
-                        });
-                    }
+            }
+            DiffTag::Replace => {
+                let old_slice = &old_lines[old_range];
+                let new_slice = &new_lines[new_range];
+                let pairs = old_slice.len().min(new_slice.len());
+                for k in 0..pairs {
+                    old_num += 1;
+                    new_num += 1;
+                    let (old_inline, new_inline) = inline_fragments(&old_slice[k], &new_slice[k]);
+                    rows.push(AlignedRow {
+                        original: Some(Cell {
+                            num: old_num,
+                            text: old_slice[k].clone(),
+                            kind: LineKind::Delete,
+                            inline: old_inline,
+                        }),
+                        changed: Some(Cell {
+                            num: new_num,
+                            text: new_slice[k].clone(),
+                            kind: LineKind::Insert,
+                            inline: new_inline,
+                        }),
+                    });
                 }
+                for o in &old_slice[pairs..] {
+                    old_num += 1;
+                    rows.push(AlignedRow {
+                        original: Some(Cell {
+                            num: old_num,
+                            text: o.clone(),
+                            kind: LineKind::Delete,
+                            inline: None,
+                        }),
+                        changed: None,
+                    });
+                }
+                for n in &new_slice[pairs..] {
+                    new_num += 1;
+                    rows.push(AlignedRow {
+                        original: None,
+                        changed: Some(Cell {
+                            num: new_num,
+                            text: n.clone(),
+                            kind: LineKind::Insert,
+                            inline: None,
+                        }),
+                    });
+                }
+            }
         }
     }
     rows
@@ -252,8 +261,15 @@ fn inline_fragments(old: &str, new: &str) -> (Option<InlineFragments>, Option<In
 }
 
 fn is_change(row: &AlignedRow) -> bool {
-    row.original.as_ref().map(|c| c.kind != LineKind::Equal).unwrap_or(false)
-        || row.changed.as_ref().map(|c| c.kind != LineKind::Equal).unwrap_or(false)
+    row.original
+        .as_ref()
+        .map(|c| c.kind != LineKind::Equal)
+        .unwrap_or(false)
+        || row
+            .changed
+            .as_ref()
+            .map(|c| c.kind != LineKind::Equal)
+            .unwrap_or(false)
 }
 
 pub fn hunk_starts(rows: &[AlignedRow]) -> Vec<usize> {
@@ -308,29 +324,34 @@ pub fn fold_runs(rows: &[AlignedRow]) -> Vec<FoldRun> {
 }
 
 fn is_unchanged(row: &AlignedRow) -> bool {
-    row.original.as_ref().map(|c| c.kind == LineKind::Equal).unwrap_or(false)
-        && row.changed.as_ref().map(|c| c.kind == LineKind::Equal).unwrap_or(false)
+    row.original
+        .as_ref()
+        .map(|c| c.kind == LineKind::Equal)
+        .unwrap_or(false)
+        && row
+            .changed
+            .as_ref()
+            .map(|c| c.kind == LineKind::Equal)
+            .unwrap_or(false)
 }
 
 pub fn plain_rows(original: Option<&[u8]>, changed: Option<&[u8]>) -> Vec<AlignedRow> {
     let old_lines = to_lines(original);
     let new_lines = to_lines(changed);
     let mut rows = Vec::new();
-    for (i, l) in old_lines.iter().enumerate() {
+    // Degraded large-file view: pair the two sides by row index so both panes
+    // always show content at the same scroll position. No change highlighting is
+    // computed here, so this is purely a readable fallback, not an alignment.
+    let len = old_lines.len().max(new_lines.len());
+    for i in 0..len {
         rows.push(AlignedRow {
-            original: Some(Cell {
+            original: old_lines.get(i).map(|l| Cell {
                 num: (i + 1) as u64,
                 text: l.clone(),
                 kind: LineKind::Equal,
                 inline: None,
             }),
-            changed: None,
-        });
-    }
-    for (i, l) in new_lines.iter().enumerate() {
-        rows.push(AlignedRow {
-            original: None,
-            changed: Some(Cell {
+            changed: new_lines.get(i).map(|l| Cell {
                 num: (i + 1) as u64,
                 text: l.clone(),
                 kind: LineKind::Equal,
@@ -365,7 +386,10 @@ mod tests {
     fn equal_lines_align_both_sides() {
         let rows = align_rows(Some(b"a\nb\n"), Some(b"a\nb\n"), false);
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r.original.is_some() && r.changed.is_some()));
+        assert!(
+            rows.iter()
+                .all(|r| r.original.is_some() && r.changed.is_some())
+        );
         assert_eq!(rows[0].original.as_ref().unwrap().num, 1);
         assert_eq!(rows[0].changed.as_ref().unwrap().num, 1);
         assert_eq!(rows[1].original.as_ref().unwrap().num, 2);
@@ -408,7 +432,11 @@ mod tests {
         // x→a, y→b paired; z deleted; c,d inserted => need to check content
         let origs: Vec<(u64, &str, LineKind)> = rows
             .iter()
-            .filter_map(|r| r.original.as_ref().map(|c| (c.num, c.text.as_str(), c.kind)))
+            .filter_map(|r| {
+                r.original
+                    .as_ref()
+                    .map(|c| (c.num, c.text.as_str(), c.kind))
+            })
             .collect();
         let news: Vec<(u64, &str, LineKind)> = rows
             .iter()
@@ -439,11 +467,7 @@ mod tests {
 
     #[test]
     fn hunk_starts_finds_change_groups() {
-        let rows = align_rows(
-            Some(b"a\nb\nfoo()\nc\n"),
-            Some(b"a\nb\nbar()\nc\n"),
-            false,
-        );
+        let rows = align_rows(Some(b"a\nb\nfoo()\nc\n"), Some(b"a\nb\nbar()\nc\n"), false);
         let starts = hunk_starts(&rows);
         assert_eq!(starts.len(), 1);
         assert_eq!(rows[starts[0]].original.as_ref().unwrap().text, "foo()");
@@ -451,13 +475,15 @@ mod tests {
 
     #[test]
     fn line_numbers_increment_through_changes() {
-        let rows = align_rows(
-            Some(b"a\nb\nc\n"),
-            Some(b"a\nx\nc\n"),
-            false,
-        );
-        let originals: Vec<u64> = rows.iter().filter_map(|r| r.original.as_ref().map(|c| c.num)).collect();
-        let changed: Vec<u64> = rows.iter().filter_map(|r| r.changed.as_ref().map(|c| c.num)).collect();
+        let rows = align_rows(Some(b"a\nb\nc\n"), Some(b"a\nx\nc\n"), false);
+        let originals: Vec<u64> = rows
+            .iter()
+            .filter_map(|r| r.original.as_ref().map(|c| c.num))
+            .collect();
+        let changed: Vec<u64> = rows
+            .iter()
+            .filter_map(|r| r.changed.as_ref().map(|c| c.num))
+            .collect();
         assert_eq!(originals, vec![1, 2, 3]);
         assert_eq!(changed, vec![1, 2, 3]);
     }
@@ -493,11 +519,14 @@ mod tests {
         );
         // rows: a(0 equal), B(1 change), c(2), d(3), E(4 change), f(5)
         let runs = fold_runs(&rows);
-        assert_eq!(runs, vec![
-            FoldRun { start: 0, end: 1 },
-            FoldRun { start: 2, end: 4 },
-            FoldRun { start: 5, end: 6 },
-        ]);
+        assert_eq!(
+            runs,
+            vec![
+                FoldRun { start: 0, end: 1 },
+                FoldRun { start: 2, end: 4 },
+                FoldRun { start: 5, end: 6 },
+            ]
+        );
     }
 
     #[test]
@@ -519,8 +548,16 @@ mod tests {
         let inline_old = orig.inline.as_ref().expect("old inline");
         let inline_new = changed.inline.as_ref().expect("new inline");
         // changed word is emphasized on each side; shared text is not
-        let old_emphasized: String = inline_old.iter().filter(|(e, _)| *e).map(|(_, t)| t.as_str()).collect();
-        let new_emphasized: String = inline_new.iter().filter(|(e, _)| *e).map(|(_, t)| t.as_str()).collect();
+        let old_emphasized: String = inline_old
+            .iter()
+            .filter(|(e, _)| *e)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let new_emphasized: String = inline_new
+            .iter()
+            .filter(|(e, _)| *e)
+            .map(|(_, t)| t.as_str())
+            .collect();
         assert_eq!(old_emphasized, "foo(a,");
         assert_eq!(new_emphasized, "foo(c,");
         // both sides keep the full original/new text across all fragments
@@ -564,10 +601,50 @@ mod tests {
     }
 
     #[test]
+    fn ignore_whitespace_ignores_indentation_and_inner_spacing() {
+        let normal = align_rows(Some(b"    foo(x, y)\n"), Some(b"\tfoo(x,y)\n"), false);
+        assert!(normal.iter().any(|r| {
+            r.original
+                .as_ref()
+                .is_some_and(|c| c.kind == LineKind::Delete)
+        }));
+
+        let ws = align_rows(Some(b"    foo(x, y)\n"), Some(b"\tfoo(x,y)\n"), true);
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].original.as_ref().unwrap().kind, LineKind::Equal);
+        assert_eq!(ws[0].changed.as_ref().unwrap().kind, LineKind::Equal);
+    }
+
+    #[test]
     fn ignore_whitespace_still_diffs_real_changes() {
         let ws = align_rows(Some(b"foo \n"), Some(b"bar\n"), true);
         // real content change is still flagged as a change, not Equal
-        assert!(ws.iter().any(|r| r.original.as_ref().is_some_and(|c| c.kind == LineKind::Delete)));
-        assert!(ws.iter().any(|r| r.changed.as_ref().is_some_and(|c| c.kind == LineKind::Insert)));
+        assert!(ws.iter().any(|r| {
+            r.original
+                .as_ref()
+                .is_some_and(|c| c.kind == LineKind::Delete)
+        }));
+        assert!(ws.iter().any(|r| {
+            r.changed
+                .as_ref()
+                .is_some_and(|c| c.kind == LineKind::Insert)
+        }));
+    }
+
+    #[test]
+    fn plain_rows_keep_both_sides_at_the_same_scroll_position() {
+        let rows = plain_rows(Some(b"a\nb\nc\n"), Some(b"x\ny\n"));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].original.as_ref().unwrap().text, "a");
+        assert_eq!(rows[0].changed.as_ref().unwrap().text, "x");
+        assert_eq!(rows[2].original.as_ref().unwrap().text, "c");
+        assert!(rows[2].changed.is_none());
+        // the degraded view has no change highlighting
+        assert!(rows.iter().all(|r| {
+            r.original
+                .as_ref()
+                .is_none_or(|c| c.kind == LineKind::Equal)
+                && r.changed.as_ref().is_none_or(|c| c.kind == LineKind::Equal)
+        }));
     }
 }

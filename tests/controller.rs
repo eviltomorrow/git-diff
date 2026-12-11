@@ -18,7 +18,13 @@ impl GitRunner for FakeRunner {
             ["diff", "--numstat", "-M"] => Ok(String::new()),
             ["diff", "--name-status", "-M"] => Ok(String::new()),
             ["ls-files", "--others", "--exclude-standard"] => Ok(String::new()),
-            ["log", "-n", "200", "--pretty=format:%h|%s|%ad|%an|%D", "--date=format:%Y-%m-%d %H:%M:%S"] => Ok("abc1234|Add feature|2026-01-01 12:34:56|Alice|main\n".into()),
+            [
+                "log",
+                "-n",
+                "200",
+                "--pretty=format:%h|%s|%ad|%an|%D",
+                "--date=format:%Y-%m-%d %H:%M:%S",
+            ] => Ok("abc1234|Add feature|2026-01-01 12:34:56|Alice|main\n".into()),
             ["show", "HEAD:main.rs"] => Ok("line1\nline2\nline3\n".into()),
             ["show", "HEAD:lib.rs"] => Ok("x\ny\n".into()),
             _ => Ok(String::new()),
@@ -41,12 +47,12 @@ struct NestedRunner;
 impl GitRunner for NestedRunner {
     fn run(&self, args: &[&str]) -> anyhow::Result<String> {
         match args {
-            ["diff", "--numstat", "-M", "HEAD"] => Ok(
-                "1\t0\tsrc/main.rs\n1\t0\tsrc/deep/lib.rs\n1\t0\ttop.rs\n".into(),
-            ),
-            ["diff", "--name-status", "-M", "HEAD"] => Ok(
-                "M\tsrc/main.rs\nM\tsrc/deep/lib.rs\nM\ttop.rs\n".into(),
-            ),
+            ["diff", "--numstat", "-M", "HEAD"] => {
+                Ok("1\t0\tsrc/main.rs\n1\t0\tsrc/deep/lib.rs\n1\t0\ttop.rs\n".into())
+            }
+            ["diff", "--name-status", "-M", "HEAD"] => {
+                Ok("M\tsrc/main.rs\nM\tsrc/deep/lib.rs\nM\ttop.rs\n".into())
+            }
             ["ls-files", "--others", "--exclude-standard"] => Ok(String::new()),
             _ => Ok(String::new()),
         }
@@ -56,6 +62,35 @@ impl GitRunner for NestedRunner {
 fn setup_nested() -> Controller<'static> {
     let facade = GitFacade::new(&NestedRunner, &PathBuf::from("/tmp"));
     Controller::new(facade, PathBuf::from("/tmp"), true, None).unwrap()
+}
+
+/// Empty repository: no HEAD, one staged file and one untracked file.
+struct EmptyRepoRunner;
+
+impl GitRunner for EmptyRepoRunner {
+    fn run(&self, args: &[&str]) -> anyhow::Result<String> {
+        match args {
+            ["rev-parse", "--verify", "HEAD"] => Err(anyhow::anyhow!("no commits")),
+            ["diff", "--numstat", "-M", git_diff::git::EMPTY_TREE] => {
+                Ok("1\t0\tstaged.rs\n".into())
+            }
+            ["diff", "--name-status", "-M", git_diff::git::EMPTY_TREE] => {
+                Ok("A\tstaged.rs\n".into())
+            }
+            ["ls-files", "--others", "--exclude-standard"] => Ok("untracked.rs\n".into()),
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+#[test]
+fn empty_repo_mode_a_shows_staged_and_untracked_files() {
+    let facade = GitFacade::new(&EmptyRepoRunner, &PathBuf::from("/tmp"));
+    let ctrl = Controller::new(facade, PathBuf::from("/tmp"), false, None).unwrap();
+    assert_eq!(ctrl.mode, ComparisonMode::WorkingVsHead);
+    assert!(!ctrl.has_commits);
+    let paths: Vec<&str> = ctrl.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["staged.rs", "untracked.rs"]);
 }
 
 #[test]
@@ -223,44 +258,44 @@ fn sort_cycles_through_modes() {
 }
 
 #[test]
-fn sorting_reloads_the_diff_for_the_newly_selected_file() {
+fn sorting_keeps_the_selected_file() {
     let mut ctrl = setup();
     // path sort keeps lib.rs (alphabetically first) on row 1
     ctrl.handle_key(key(KeyCode::Down));
     assert_eq!(ctrl.diff_file.as_ref().unwrap().path, "lib.rs");
     // two `s`: path -> status -> added; main.rs (2 added) now sorts before
-    // lib.rs (1 added), so the row under the cursor becomes main.rs
+    // lib.rs (1 added), but the cursor must stay on lib.rs
     ctrl.handle_key(key(KeyCode::Char('s')));
     ctrl.handle_key(key(KeyCode::Char('s')));
     assert_eq!(ctrl.sort, git_diff::tree::SortMode::Added);
     match &ctrl.visible_rows()[ctrl.cursor] {
-        git_diff::tree::VisibleRow::File { file, .. } => assert_eq!(file.path, "main.rs"),
+        git_diff::tree::VisibleRow::File { file, .. } => assert_eq!(file.path, "lib.rs"),
         _ => panic!("expected a file row"),
     }
     assert_eq!(
         ctrl.diff_file.as_ref().map(|f| f.path.as_str()),
-        Some("main.rs"),
-        "diff panel must follow the newly selected file, not stay on lib.rs"
+        Some("lib.rs"),
+        "sorting must keep the selected file, not jump to whatever row now sits at the old index"
     );
 }
 
 #[test]
-fn cancelling_filter_resets_diff_to_selection() {
+fn cancelling_filter_restores_the_previous_selection() {
     let mut ctrl = setup();
     ctrl.handle_key(key(KeyCode::Down)); // -> lib.rs
     assert_eq!(ctrl.diff_file.as_ref().unwrap().path, "lib.rs");
-    // start filtering then cancel: cursor returns to row 0 (the root dir) and
-    // the diff panel must not keep showing lib.rs
+    // start filtering then cancel: the pre-filter selection must come back,
+    // not the root row with an empty diff panel
     ctrl.handle_key(key(KeyCode::Char('/')));
     for ch in ['l', 'i', 'b'] {
         ctrl.handle_key(key(KeyCode::Char(ch)));
     }
     ctrl.handle_key(key(KeyCode::Esc));
     assert!(ctrl.filter.is_none());
-    assert_eq!(ctrl.cursor, 0);
-    assert!(
-        ctrl.diff_file.is_none(),
-        "diff must clear when the selection leaves the file"
+    assert_eq!(ctrl.cursor, 1);
+    assert_eq!(
+        ctrl.diff_file.as_ref().map(|f| f.path.as_str()),
+        Some("lib.rs")
     );
 }
 
@@ -294,6 +329,18 @@ fn goto_line_jumps_diff_cursor() {
     }
     ctrl.handle_key(key(KeyCode::Enter));
     assert_eq!(ctrl.diff_cursor, total - 1);
+}
+
+#[test]
+fn goto_ignores_global_shortcuts_while_typing() {
+    let mut ctrl = setup();
+    ctrl.handle_key(key(KeyCode::Char('g')));
+    // `s` is a global sort shortcut but must be swallowed during goto input
+    ctrl.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(ctrl.sort, git_diff::tree::SortMode::Path);
+    assert!(ctrl.goto.is_some(), "goto input should still be active");
+    ctrl.handle_key(key(KeyCode::Esc));
+    assert!(ctrl.goto.is_none());
 }
 
 #[test]
@@ -350,14 +397,22 @@ fn collapse_all_then_expand_all() {
     let mut ctrl = setup_nested();
     // dirs visible initially: src, src/deep, top.rs
     let before = ctrl.visible_rows();
-    assert!(before.iter().any(|r| matches!(r, git_diff::tree::VisibleRow::Dir { .. })));
+    assert!(
+        before
+            .iter()
+            .any(|r| matches!(r, git_diff::tree::VisibleRow::Dir { .. }))
+    );
     ctrl.handle_key(key(KeyCode::Char('[')));
     let collapsed = ctrl.visible_rows();
     // only root dirs remain; nested files hidden
-    assert!(collapsed.iter().any(|r| matches!(r, git_diff::tree::VisibleRow::Dir { .. })));
-    assert!(!collapsed
-        .iter()
-        .any(|r| matches!(r, git_diff::tree::VisibleRow::File { file, .. } if file.path.contains('/'))));
+    assert!(
+        collapsed
+            .iter()
+            .any(|r| matches!(r, git_diff::tree::VisibleRow::Dir { .. }))
+    );
+    assert!(!collapsed.iter().any(
+        |r| matches!(r, git_diff::tree::VisibleRow::File { file, .. } if file.path.contains('/'))
+    ));
     ctrl.handle_key(key(KeyCode::Char(']')));
     let expanded = ctrl.visible_rows();
     assert!(expanded.len() >= before.len());

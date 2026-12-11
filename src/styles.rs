@@ -5,7 +5,7 @@ pub const ACTIVE_BORDER: Color = Color::Cyan;
 pub const INACTIVE_BORDER: Color = Color::DarkGray;
 pub const DIR_FG: Color = Color::Yellow;
 pub const FILE_FG: Color = Color::White;
-pub const SELECTED_BG: Color = Color::Blue;
+pub const SELECTED_BG: Color = Color::Rgb(31, 42, 58);
 pub const STATUS_OK: Color = Color::Green;
 pub const STATUS_ERR: Color = Color::Red;
 pub const DIM: Color = Color::DarkGray;
@@ -17,19 +17,19 @@ pub const DELETED_FG: Color = Color::Red;
 pub const RENAMED_FG: Color = Color::Cyan;
 pub const UNTRACKED_FG: Color = Color::Green;
 
-pub const ADD_BG: Color = Color::Rgb(30, 62, 42);
-pub const DEL_BG: Color = Color::Rgb(80, 36, 42);
+pub const ADD_BG: Color = Color::Rgb(22, 46, 30);
+pub const DEL_BG: Color = Color::Rgb(58, 26, 30);
 
 /// Stronger background for inline-emphasized characters within an added line.
-pub const INLINE_ADD_BG: Color = Color::Rgb(60, 140, 78);
+pub const INLINE_ADD_BG: Color = Color::Rgb(40, 96, 56);
 /// Stronger background for inline-emphasized characters within a deleted line.
-pub const INLINE_DEL_BG: Color = Color::Rgb(175, 62, 60);
+pub const INLINE_DEL_BG: Color = Color::Rgb(120, 44, 44);
 /// Background for trailing whitespace markers.
-pub const TRAILING_WS_BG: Color = Color::Rgb(150, 90, 40);
+pub const TRAILING_WS_BG: Color = Color::Rgb(140, 82, 36);
 /// Background for the current diff cursor line.
-pub const CURSOR_BG: Color = Color::Rgb(40, 50, 70);
+pub const CURSOR_BG: Color = Color::Rgb(38, 48, 66);
 /// Background for diff-internal search matches (`f`).
-pub const SEARCH_BG: Color = Color::Rgb(90, 70, 20);
+pub const SEARCH_BG: Color = Color::Rgb(90, 74, 24);
 
 pub fn status_fg(status: crate::model::Status) -> Color {
     match status {
@@ -42,7 +42,9 @@ pub fn status_fg(status: crate::model::Status) -> Color {
 }
 
 pub fn header_style() -> Style {
-    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::BOLD)
 }
 
 pub fn help_style() -> Style {
@@ -54,7 +56,9 @@ pub fn separator_style() -> Style {
 }
 
 pub fn key_style() -> Style {
-    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
 }
 
 pub fn status_sep_style() -> Style {

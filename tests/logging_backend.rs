@@ -212,7 +212,7 @@ fn hscroll_then_switch_leaves_no_stale_cells() {
     for _ in 0..4 {
         app.handle_key(key(KeyCode::Right));
     }
-    let stale_h = walk_stale(&mut app, &mut terminal, &[KeyCode::Tab]);
+    let stale_h = full_redraw_walk(&mut app, &mut terminal, &[KeyCode::Tab]);
     eprintln!("stale after hscroll switch: {:?}", stale_h);
     assert!(stale_h.is_empty(), "hscroll stale: {stale_h:?}");
 }
@@ -471,7 +471,9 @@ fn tabs_are_expanded_before_render() {
     let mut tabs: Vec<(u16, u16)> = Vec::new();
     for y in 0..frame.buffer.area.height {
         for x in 0..frame.buffer.area.width {
-            if let Some(c) = frame.buffer.cell((x, y)) && c.symbol().contains('\t') {
+            if let Some(c) = frame.buffer.cell((x, y))
+                && c.symbol().contains('\t')
+            {
                 tabs.push((x, y));
             }
         }

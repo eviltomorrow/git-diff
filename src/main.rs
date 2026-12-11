@@ -22,7 +22,10 @@ fn repo_root() -> anyhow::Result<PathBuf> {
             if hint.is_empty() {
                 bail!("当前目录不是 git 仓库\n提示：请先进入一个 git 仓库，或在其中执行 `git init`")
             } else {
-                bail!("当前目录不是 git 仓库（{}）\n提示：请先进入一个 git 仓库，或在其中执行 `git init`", hint)
+                bail!(
+                    "当前目录不是 git 仓库（{}）\n提示：请先进入一个 git 仓库，或在其中执行 `git init`",
+                    hint
+                )
             }
         }
         Err(e) => bail!("无法运行 git：{}\n提示：请确认已安装 git 并配置 PATH", e),

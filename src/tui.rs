@@ -3,9 +3,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,7 +19,7 @@ use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthStr;
 
 use crate::align::{Cell as AlignCell, LineKind};
-use crate::controller::{Controller, Focus, Overlay};
+use crate::controller::{Controller, Focus, Overlay, ProjectedRow};
 use crate::git::{GitFacade, GitRunner};
 use crate::model::{ChangedFile, CommitEntry, ComparisonMode, Status};
 use crate::styles;
@@ -108,7 +112,9 @@ pub struct NavKey {
     goto: Option<String>,
     ignore_whitespace: bool,
     status: String,
+    status_is_error: bool,
     loading: bool,
+    focus: Focus,
     overlay: u64,
 }
 
@@ -169,7 +175,9 @@ impl<'a> App<'a> {
             goto: c.goto.clone(),
             ignore_whitespace: c.ignore_whitespace,
             status: c.status.clone(),
+            status_is_error: c.status_is_error,
             loading: c.loading,
+            focus: c.focus,
             overlay: overlay_key(c),
         }
     }
@@ -192,6 +200,38 @@ impl<'a> App<'a> {
             self.full_redraw = true;
             return;
         }
+        // focus changes swap the contextual hint block; its CJK glyphs move
+        if now.focus != before.focus {
+            self.full_redraw = true;
+            return;
+        }
+        // the header's mode/ref labels are CJK and can change width
+        if now.mode != before.mode || now.selected_commit != before.selected_commit {
+            self.full_redraw = true;
+            return;
+        }
+        // folding changes the row projection; status messages live in a CJK
+        // rich status bar. Both are infrequent, so a full redraw is cheap.
+        if now.fold_unchanged != before.fold_unchanged
+            || now.status != before.status
+            || now.status_is_error != before.status_is_error
+        {
+            self.full_redraw = true;
+            return;
+        }
+        // Entering/leaving an input mode swaps the whole hint block; typing
+        // there only needs a full redraw when the input itself has wide glyphs.
+        let input_mode_changed = now.filter.is_some() != before.filter.is_some()
+            || now.search.is_some() != before.search.is_some()
+            || now.goto.is_some() != before.goto.is_some();
+        let wide_input = [&now.filter, &before.filter, &now.search, &before.search]
+            .into_iter()
+            .flatten()
+            .any(|s| wide_str(s));
+        if input_mode_changed || wide_input {
+            self.full_redraw = true;
+            return;
+        }
         let diff_moved = now.diff_cursor != before.diff_cursor
             || now.diff_vscroll != before.diff_vscroll
             || now.diff_hscroll != before.diff_hscroll
@@ -210,7 +250,9 @@ impl<'a> App<'a> {
             || now.goto != before.goto
             || now.ignore_whitespace != before.ignore_whitespace
             || now.status != before.status
-            || now.loading != before.loading;
+            || now.status_is_error != before.status_is_error
+            || now.loading != before.loading
+            || now.focus != before.focus;
         // the header's "行" wide glyph shifts when the line numbers change digit
         // count (e.g. 9 -> 10), so a diff cursor move can need a full redraw
         // even for ASCII content
@@ -237,12 +279,15 @@ impl<'a> App<'a> {
     fn diff_has_wide(&self) -> bool {
         use unicode_width::UnicodeWidthChar;
         self.ctrl.diff_rows.iter().any(|r| {
-            r.original
-                .as_ref()
-                .is_some_and(|x| x.text.chars().any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1))
-                || r.changed
-                    .as_ref()
-                    .is_some_and(|x| x.text.chars().any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1))
+            r.original.as_ref().is_some_and(|x| {
+                x.text
+                    .chars()
+                    .any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
+            }) || r.changed.as_ref().is_some_and(|x| {
+                x.text
+                    .chars()
+                    .any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
+            })
         })
     }
 
@@ -253,7 +298,8 @@ impl<'a> App<'a> {
                 crate::tree::VisibleRow::File { file, .. } => &file.path,
                 crate::tree::VisibleRow::Dir { path, .. } => path,
             };
-            name.chars().any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
+            name.chars()
+                .any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
         })
     }
 
@@ -265,6 +311,14 @@ impl<'a> App<'a> {
                 .diff_file
                 .as_ref()
                 .is_some_and(|f| wide_str(&f.path))
+    }
+
+    /// Whether either side label (HEAD / 暂存区 / 工作区 / commit hash) contains
+    /// a double-width glyph. The labels move when the diff divider is dragged,
+    /// so a resize needs a full redraw to clear their trailing cells.
+    fn side_labels_wide(&self) -> bool {
+        let (orig, changed) = self.ctrl.side_labels();
+        wide_str(&orig) || wide_str(&changed)
     }
 
     /// Whether the next render must be a full redraw; consume the flag.
@@ -332,7 +386,7 @@ impl<'a> App<'a> {
                     // One clear after the final layout settles removes any
                     // cells left trailing double-width glyphs while dragging.
                     if std::mem::take(&mut self.drag_resized)
-                        && (self.diff_has_wide() || self.list_has_wide())
+                        && (self.diff_has_wide() || self.list_has_wide() || self.side_labels_wide())
                     {
                         self.full_redraw = true;
                     }
@@ -375,6 +429,17 @@ impl<'a> App<'a> {
         let resized = before_diff != self.diff_pct;
         if resized {
             self.drag_resized = true;
+            // Moving the divider shifts the CJK side labels and can leave
+            // trailing wide-glyph cells that ratatui's incremental diff skips.
+            // Clear once per actual width change while dragging so the pane
+            // header always renders correctly.
+            if self.side_labels_wide() || self.diff_has_wide() {
+                self.full_redraw = true;
+            }
+        }
+        if before_focus != self.ctrl.focus {
+            // focus swaps the contextual hint block (CJK glyphs move)
+            self.full_redraw = true;
         }
         let scrolled = before_scroll
             != (
@@ -478,28 +543,39 @@ impl<'a> App<'a> {
         // the file list is a fixed, non-resizable column that can be hidden
         // entirely, in which case the diff takes the full width
         let show_list = self.ctrl.sidebar_visible;
-        let list_w = if show_list { fixed_list_width(chunks[1].width) } else { 0 };
+        let list_w = if show_list {
+            fixed_list_width(chunks[1].width)
+        } else {
+            0
+        };
         let panels = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(list_w), Constraint::Min(0)])
             .split(chunks[1]);
+        let diff_area = panels[1];
         // the diff area is split again; both halves are passed to the renderer
         // so the draggable divider and hit-testing share one geometry
         let diff_cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(self.diff_pct), Constraint::Percentage(100 - self.diff_pct)])
-            .split(panels[1]);
+            .constraints([
+                Constraint::Percentage(self.diff_pct),
+                Constraint::Percentage(100 - self.diff_pct),
+            ])
+            .split(diff_area);
         let list_height = if show_list {
             panels[0].height.saturating_sub(2) as usize
         } else {
             0
         };
-        let diff_height = panels[1].height.saturating_sub(3) as usize;
-        // horizontal scrolling is shared, so the narrower pane bounds it
+        // shared file header + side-label row sit above the diff content
+        let diff_height = diff_area.height.saturating_sub(2) as usize;
+        let gutter = line_number_width(&self.ctrl.diff_rows);
+        // horizontal scrolling is shared; the right pane loses one column to
+        // the divider, so the narrower content area bounds it
         let diff_width = diff_cols[0]
             .width
-            .min(diff_cols[1].width)
-            .saturating_sub(10) as usize;
+            .min(diff_cols[1].width.saturating_sub(1))
+            .saturating_sub((gutter + 3) as u16) as usize;
         let max_line_w = self
             .ctrl
             .diff_rows
@@ -512,14 +588,15 @@ impl<'a> App<'a> {
             })
             .max()
             .unwrap_or(0);
-        self.ctrl.update_viewports(list_height, diff_height, diff_width, max_line_w);
+        self.ctrl
+            .update_viewports(list_height, diff_height, diff_width, max_line_w);
         self.panels_rect = chunks[1];
         self.list_rect = panels[0];
-        self.diff_rect = panels[1];
+        self.diff_rect = diff_area;
         self.diff_divider_x = diff_cols[1].x;
         // keep the stat-column target in sync with the list's inner width
         self.update_stats_visibility(if show_list {
-            panels[0].width.saturating_sub(2) as usize
+            panels[0].width.saturating_sub(1) as usize
         } else {
             0
         });
@@ -529,30 +606,41 @@ impl<'a> App<'a> {
         if show_list {
             render_filelist(f, panels[0], &mut self.ctrl, reveal);
         }
-        render_diffview(f, diff_cols[0], diff_cols[1], &mut self.ctrl);
+        render_diffview(
+            f,
+            diff_area,
+            diff_cols[0],
+            diff_cols[1],
+            &mut self.ctrl,
+            gutter,
+        );
         render_statusbar(f, chunks[2], &self.ctrl);
         if self.drag || self.hover {
             render_divider_highlight(
                 f,
                 self.diff_divider_x,
-                self.diff_rect.y,
-                self.diff_rect.height,
+                self.diff_rect.y + 1,
+                self.diff_rect.height.saturating_sub(1),
                 self.drag,
             );
         }
 
         match &self.ctrl.overlay {
-            Some(Overlay::CommitPicker { commits, cursor, preview_scroll }) => {
-                let preview = self
-                    .ctrl
-                    .commit_messages
-                    .get(&commits[*cursor].short_hash)
+            Some(Overlay::CommitPicker {
+                commits,
+                cursor,
+                preview_scroll,
+            }) => {
+                let preview = commits
+                    .get(*cursor)
+                    .and_then(|e| self.ctrl.commit_messages.get(&e.short_hash))
                     .map(String::as_str);
                 // preview rows = panel inner height minus header + hint lines,
                 // used as the PgUp/PgDn scroll page
                 let panel_h = commit_picker_height(commits.len(), area.height);
                 self.ctrl.commit_preview_viewport = panel_h.saturating_sub(5) as usize;
-                let max_scroll = render_commit_picker(f, area, commits, *cursor, preview, *preview_scroll);
+                let max_scroll =
+                    render_commit_picker(f, area, commits, *cursor, preview, *preview_scroll);
                 self.ctrl.commit_preview_max_scroll = max_scroll;
             }
             Some(Overlay::Help) => render_help(f, area),
@@ -565,31 +653,61 @@ impl<'a> App<'a> {
 
 fn render_header(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
     let path_str = ctrl.repo_path.display().to_string();
+    // clear the info row so shrinking CJK text can't leave trailing cells
+    f.render_widget(
+        Clear,
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
     let mode_desc = match ctrl.mode {
         ComparisonMode::CommitVsHead => {
             let commit = ctrl.selected_commit.as_deref().unwrap_or("?");
-            format!("HEAD ↔ {}", commit)
+            format!("{} → HEAD", commit)
         }
-        m => format!("比较模式: {}", m.label()),
+        m => m.label().to_string(),
     };
     let mut spans: Vec<Span<'static>> = vec![
         Span::raw(" "),
+        Span::styled(
+            format!("[{}]", ctrl.mode.letter()),
+            Style::default()
+                .fg(styles::HEADER_FG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  │  ", styles::separator_style()),
         Span::styled(mode_desc, styles::header_style()),
     ];
     if let Some(branch) = &ctrl.branch {
-        spans.push(Span::styled(format!("  [{}]", branch), Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled("  │  ", styles::separator_style()));
+        spans.push(Span::styled(
+            branch.clone(),
+            Style::default().fg(Color::Cyan),
+        ));
     }
-    spans.push(Span::styled(format!("  {}", path_str), Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled("  │  ", styles::separator_style()));
+    spans.push(Span::styled(path_str, Style::default().fg(Color::DarkGray)));
     // diff position summary, right-aligned in the top row
     let stats = diff_status(ctrl);
     let w = area.width as usize;
     if stats.is_empty() {
-        f.render_widget(Paragraph::new(Line::from(spans)), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+        let out = pad_spans(truncate_spans(spans, w), w);
+        f.render_widget(
+            Paragraph::new(Line::from(out)),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+        );
     } else {
         // Right-align the stats text to the very edge of the row. It slides
-        // horizontally when its length changes, but the event loop forces a
-        // full redraw on any navigation change, so the wide "行" glyph never
-        // leaves residue behind.
+        // horizontally when its length changes; the event loop requests a full
+        // redraw when the wide "行" glyph or its digit count moves.
         let stats_w = UnicodeWidthStr::width(stats.as_str());
         let avail = w.saturating_sub(stats_w);
         let mut out = truncate_spans(spans, avail);
@@ -598,67 +716,186 @@ fn render_header(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
             out.push(Span::raw(" ".repeat(avail - used)));
         }
         out.push(Span::styled(stats, Style::default().fg(Color::DarkGray)));
-        f.render_widget(Paragraph::new(Line::from(out)), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+        f.render_widget(
+            Paragraph::new(Line::from(out)),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+        );
     }
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "─".repeat(area.width as usize),
             styles::separator_style(),
         ))),
-        Rect { x: area.x, y: area.y + 1, width: area.width, height: 1 },
+        Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: area.width,
+            height: 1,
+        },
     );
 }
 
 // ------------------------------------------------------------- file list
 
 fn render_filelist(f: &mut Frame, area: Rect, ctrl: &mut Controller<'_>, reveal: f32) {
+    // Editor-style sidebar: no outer frame, just a header band, a thin rule and
+    // a single vertical seam on the right edge.
+    let content_w = area.width.saturating_sub(1);
+    let inner = Rect {
+        x: area.x,
+        y: area.y,
+        width: content_w,
+        height: area.height,
+    };
     let is_active = ctrl.focus == Focus::FileList;
-    let border_fg = if is_active { styles::ACTIVE_BORDER } else { styles::INACTIVE_BORDER };
-    let block = Block::default()
-        .title(format!(" 变更文件 ({}) ", ctrl.files.len()))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_fg))
-        .border_type(BorderType::Rounded);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let border_fg = if is_active {
+        styles::ACTIVE_BORDER
+    } else {
+        styles::DIM
+    };
+
+    // header line: title, count, sort state, and the list's total +/-
+    let total_added: u64 = ctrl.files.iter().map(|f| f.added).sum();
+    let total_deleted: u64 = ctrl.files.iter().map(|f| f.deleted).sum();
+    let mut header_spans = vec![
+        Span::styled(
+            "变更文件",
+            Style::default()
+                .fg(styles::HEADER_FG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", ctrl.files.len()),
+            Style::default().fg(styles::DIM),
+        ),
+    ];
+    if ctrl.sort != SortMode::Path {
+        let label = match ctrl.sort {
+            SortMode::Path => "路径",
+            SortMode::Status => "状态",
+            SortMode::Added => "增行",
+        };
+        header_spans.push(Span::styled(
+            format!("  ↕ {}", label),
+            Style::default().fg(styles::DIM),
+        ));
+    }
+    let mut total_spans = vec![
+        Span::styled(
+            format!("+{}", total_added),
+            Style::default().fg(styles::ADDED_FG),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", total_deleted),
+            Style::default().fg(styles::DELETED_FG),
+        ),
+    ];
+    let total_w: usize = total_spans.iter().map(|s| s.width()).sum();
+    let width = inner.width as usize;
+    let show_total = width > total_w + 14;
+    let avail = if show_total {
+        width.saturating_sub(total_w + 2)
+    } else {
+        width
+    };
+    let mut spans = truncate_spans(header_spans, avail);
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    if used < avail {
+        spans.push(Span::raw(" ".repeat(avail - used)));
+    }
+    if show_total {
+        spans.push(Span::raw(" "));
+        spans.append(&mut total_spans);
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(
+        Clear,
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(pad_spans(spans, width))),
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+    f.render_widget(
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(styles::DIM),
+        )),
+        Rect {
+            x: inner.x,
+            y: inner.y + 1,
+            width: inner.width,
+            height: 1,
+        },
+    );
+
+    // the seam between the list and the diff area
+    for y in inner.y..inner.y + inner.height {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "│",
+                Style::default().fg(border_fg),
+            ))),
+            Rect {
+                x: area.x + area.width.saturating_sub(1),
+                y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
 
     let rows = ctrl.visible_rows();
+    let list_height = inner.height.saturating_sub(2);
+    // clear the scrollable rows so collapsing/filtering can't leave old rows
+    f.render_widget(
+        Clear,
+        Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: list_height,
+        },
+    );
     if rows.is_empty() {
-        let msg = Line::from(Span::styled("(no changes)", Style::default().fg(styles::DIM)));
-        let y = inner.y + inner.height.saturating_div(2);
+        if list_height == 0 {
+            return;
+        }
+        let msg = Line::from(Span::styled(
+            "(no changes)",
+            Style::default().fg(styles::DIM),
+        ));
+        let y = inner.y + 2 + list_height.saturating_div(2);
         f.render_widget(
             Paragraph::new(msg).alignment(ratatui::layout::Alignment::Center),
-            Rect { x: inner.x, y, width: inner.width, height: 1 },
+            Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            },
         );
         return;
     }
 
     let cols = ListLayout::for_width(inner.width as usize, reveal);
-    let list_height = inner.height.saturating_sub(2) as usize;
-
-    let header_style = Style::default().fg(styles::HEADER_FG).add_modifier(Modifier::BOLD);
-    let mut header = vec![
-        Span::raw(" ".repeat(ListLayout::MARKER_W)),
-        Span::styled(pad_right("Name", cols.name), header_style),
-        Span::raw(" ".repeat(cols.pad())),
-    ];
-    if cols.plus_cols() > 0 {
-        header.push(Span::raw(" "));
-        header.push(Span::styled(pad_left("+", ListLayout::PLUS_W), header_style));
-    }
-    if cols.minus_cols() > 0 {
-        header.push(Span::raw(" "));
-        header.push(Span::styled(pad_left("-", ListLayout::MINUS_W), header_style));
-    }
-    if cols.status_cols() > 0 {
-        header.push(Span::raw(" "));
-        header.push(Span::styled(pad_left("Status", ListLayout::STATUS_W), header_style));
-    }
-    f.render_widget(Line::from(header), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
-    f.render_widget(
-        Line::from(Span::styled("─".repeat(inner.width as usize), Style::default().fg(styles::DIM))),
-        Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 },
-    );
+    let list_height = list_height as usize;
 
     if ctrl.cursor >= rows.len() {
         ctrl.cursor = rows.len().saturating_sub(1);
@@ -749,22 +986,43 @@ impl ListLayout {
     }
 }
 
-fn render_list_row(f: &mut Frame, inner: Rect, row: &VisibleRow, y: u16, is_selected: bool, cols: ListLayout) {
+fn render_list_row(
+    f: &mut Frame,
+    inner: Rect,
+    row: &VisibleRow,
+    y: u16,
+    is_selected: bool,
+    cols: ListLayout,
+) {
     let selected_style = Style::default()
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
-    let row_style = if is_selected { selected_style } else { Style::default() };
+    let row_style = if is_selected {
+        selected_style
+    } else {
+        Style::default()
+    };
     let width = inner.width as usize;
 
     let marker = if is_selected {
-        Span::styled("▌ ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        Span::styled(
+            "▌ ",
+            Style::default()
+                .fg(styles::ACTIVE_BORDER)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::raw("  ")
     };
 
     // stat segments slide in from the right; any not-yet-revealed columns are
     // blank padding so the filename column shrinks smoothly
-    let stat_spans = |plus: &str, minus: &str, plus_style: Style, minus_style: Style, status: &str, status_style: Style| {
+    let stat_spans = |plus: &str,
+                      minus: &str,
+                      plus_style: Style,
+                      minus_style: Style,
+                      status: &str,
+                      status_style: Style| {
         let mut spans = vec![Span::raw(" ".repeat(cols.pad()))];
         if cols.plus_cols() > 0 {
             spans.push(Span::raw(" "));
@@ -772,32 +1030,53 @@ fn render_list_row(f: &mut Frame, inner: Rect, row: &VisibleRow, y: u16, is_sele
         }
         if cols.minus_cols() > 0 {
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(pad_left(minus, ListLayout::MINUS_W), minus_style));
+            spans.push(Span::styled(
+                pad_left(minus, ListLayout::MINUS_W),
+                minus_style,
+            ));
         }
         if cols.status_cols() > 0 {
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(pad_left(status, ListLayout::STATUS_W), status_style));
+            spans.push(Span::styled(
+                pad_left(status, ListLayout::STATUS_W),
+                status_style,
+            ));
         }
         spans
     };
 
-    let line = match row {
-        VisibleRow::Dir { collapsed, path, added, deleted, guide, depth, .. } => {
+    let mut spans = match row {
+        VisibleRow::Dir {
+            collapsed,
+            path,
+            added,
+            deleted,
+            guide,
+            depth,
+            ..
+        } => {
             let is_root = *depth == 0;
-            // the root (current directory) is display-only: no collapse arrow,
-            // just the folder emoji. child dirs get the ▾/▸ collapse arrow.
-            let icon = if is_root { "📁 " } else if *collapsed { "▸ " } else { "▾ " };
+            let icon = if is_root || !*collapsed {
+                "▾ "
+            } else {
+                "▸ "
+            };
             // keep the indentation inside the name column; never let deep
             // guides push the stats out of alignment
-            let guide = truncate(guide, cols.name);
-            let name_avail = cols.name.saturating_sub(UnicodeWidthStr::width(guide.as_str()));
+            let guide = truncate_left(guide, cols.name.saturating_sub(8));
+            let name_avail = cols
+                .name
+                .saturating_sub(UnicodeWidthStr::width(guide.as_str()));
             let mut spans = vec![
                 marker,
                 // relationship lines stay thin (dim, not bold) even when
                 // the row is selected
                 Span::styled(guide, guide_style()),
                 Span::styled(
-                    pad_right(&truncate(&format!("{}{}", icon, short_name(path)), name_avail), name_avail),
+                    pad_right(
+                        &truncate(&format!("{}{}", icon, short_name(path)), name_avail),
+                        name_avail,
+                    ),
                     row_style.fg(Color::Yellow),
                 ),
             ];
@@ -809,23 +1088,31 @@ fn render_list_row(f: &mut Frame, inner: Rect, row: &VisibleRow, y: u16, is_sele
                 "",
                 row_style,
             ));
-            Line::from(spans)
+            spans
         }
         VisibleRow::File { file, guide, .. } => {
             let status_style = if is_selected {
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(styles::status_fg(file.status))
             };
             let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-            let guide = truncate(guide, cols.name);
-            let name_avail = cols.name.saturating_sub(UnicodeWidthStr::width(guide.as_str()));
+            let guide = truncate_left(guide, cols.name.saturating_sub(8));
+            let name_avail = cols
+                .name
+                .saturating_sub(UnicodeWidthStr::width(guide.as_str()));
             let mut spans = vec![
                 marker,
                 Span::styled(guide, guide_style()),
                 Span::styled(
                     pad_right(&truncate(name, name_avail), name_avail),
-                    if is_selected { row_style.fg(Color::White) } else { Style::default().fg(Color::White) },
+                    if is_selected {
+                        row_style.fg(Color::White)
+                    } else {
+                        Style::default().fg(Color::Reset)
+                    },
                 ),
             ];
             spans.extend(stat_spans(
@@ -836,10 +1123,30 @@ fn render_list_row(f: &mut Frame, inner: Rect, row: &VisibleRow, y: u16, is_sele
                 file.status.letter(),
                 status_style,
             ));
-            Line::from(spans)
+            spans
         }
     };
-    f.render_widget(line, Rect { x: inner.x, y: inner.y + 2 + y, width: width as u16, height: 1 });
+
+    // Fill the whole row so the selection reads as a continuous band, and use
+    // a low-saturation background instead of a bright blue block.
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    if used < width {
+        spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    let style = if is_selected {
+        Style::default().bg(styles::SELECTED_BG)
+    } else {
+        Style::default()
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(style),
+        Rect {
+            x: inner.x,
+            y: inner.y + 2 + y,
+            width: width as u16,
+            height: 1,
+        },
+    );
 }
 
 /// Relationship lines (├─ └─ │) are always thin: dim, never bold.
@@ -851,15 +1158,25 @@ fn guide_style() -> Style {
 /// brighter, and huge counts turn yellow for attention.
 fn amount_style(n: u64, positive: bool, is_selected: bool) -> Style {
     if is_selected {
-        return Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+        return Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
     }
     let base = match n {
         0 => styles::DIM,
         1..=9 => {
-            if positive { Color::Green } else { Color::Red }
+            if positive {
+                Color::Green
+            } else {
+                Color::Red
+            }
         }
         10..=99 => {
-            if positive { Color::Rgb(90, 220, 90) } else { Color::Rgb(255, 90, 90) }
+            if positive {
+                Color::Rgb(90, 220, 90)
+            } else {
+                Color::Rgb(255, 90, 90)
+            }
         }
         _ => Color::Yellow,
     };
@@ -868,38 +1185,97 @@ fn amount_style(n: u64, positive: bool, is_selected: bool) -> Style {
 
 // ----------------------------------------------------------------- diff
 
-fn render_diffview(f: &mut Frame, orig_area: Rect, changed_area: Rect, ctrl: &mut Controller<'_>) {
+fn render_diffview(
+    f: &mut Frame,
+    area: Rect,
+    orig_area: Rect,
+    changed_area: Rect,
+    ctrl: &mut Controller<'_>,
+    gutter: usize,
+) {
+    let file = ctrl.diff_file.clone();
+    let (orig_label, changed_label) = ctrl.side_labels();
+
+    // Shared sticky file header across both panes.
+    render_diff_file_header(f, area, ctrl);
+    // Side labels on their own row. The right label starts at the right pane's
+    // content column (one past the divider), so its leading space is not eaten
+    // by the divider and both labels line up with their panes.
+    let diff_active = ctrl.focus == Focus::Diff;
+    let changed_label_area = Rect {
+        x: changed_area.x.saturating_add(1),
+        y: area.y + 1,
+        width: changed_area.width.saturating_sub(1),
+        height: 1,
+    };
+    render_side_label(f, orig_area, area.y + 1, &orig_label, diff_active);
+    render_side_label(
+        f,
+        changed_label_area,
+        area.y + 1,
+        &changed_label,
+        diff_active,
+    );
+    // Thin vertical seam between the panes.
+    let divider_x = changed_area.x;
+    for y in area.y + 1..area.y + area.height {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "│",
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x: divider_x,
+                y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
+
+    let content_y = area.y + 2;
+    let content_h = area.height.saturating_sub(2);
+    let orig_content = Rect {
+        x: orig_area.x,
+        y: content_y,
+        width: orig_area.width,
+        height: content_h,
+    };
+    let changed_content = Rect {
+        x: changed_area.x.saturating_add(1),
+        y: content_y,
+        width: changed_area.width.saturating_sub(1),
+        height: content_h,
+    };
     // Clear both panes up front so every cell is re-evaluated when the
     // selected file changes. This defends against ghost residue from the
     // previous file lingering at cells that a normal redraw would skip (e.g.
     // cells that trail a double-width glyph).
-    f.render_widget(Clear, orig_area);
-    f.render_widget(Clear, changed_area);
-    let file = ctrl.diff_file.clone();
-    let (orig_label, changed_label) = ctrl.side_labels();
+    f.render_widget(Clear, orig_content);
+    f.render_widget(Clear, changed_content);
 
-    let scrollbar_needed = ctrl.diff_rows.len() > (changed_area.height.saturating_sub(2)) as usize;
+    let (total, start) = ctrl.projected_metrics();
+    let scrollbar_needed = total > content_h as usize;
+    let _ = start;
 
     match file {
         Some(file) => {
-            let orig_title = pane_title(&orig_label, &file);
-            let changed_title = pane_title(&changed_label, &file);
             if file.is_binary {
-                render_placeholder_pane(f, orig_area, &orig_title, "(binary file)", ctrl);
-                render_placeholder_pane(f, changed_area, &changed_title, "(binary file)", ctrl);
+                render_placeholder_pane(f, orig_content, "(binary file)");
+                render_placeholder_pane(f, changed_content, "(binary file)");
                 return;
             }
             let orig_empty = ctrl.diff_rows.iter().all(|r| r.original.is_none());
             let changed_empty = ctrl.diff_rows.iter().all(|r| r.changed.is_none());
             if orig_empty {
-                render_placeholder_pane(f, orig_area, &orig_title, "(no original content)", ctrl);
+                render_placeholder_pane(f, orig_content, "(no original content)");
             } else {
-                render_diff_pane(f, orig_area, &orig_title, true, ctrl);
+                render_diff_pane(f, orig_content, true, ctrl, gutter);
             }
             if changed_empty {
-                render_placeholder_pane(f, changed_area, &changed_title, "(no changed content)", ctrl);
+                render_placeholder_pane(f, changed_content, "(no changed content)");
             } else {
-                render_diff_pane(f, changed_area, &changed_title, false, ctrl);
+                render_diff_pane(f, changed_content, false, ctrl, gutter);
             }
         }
         None => {
@@ -914,38 +1290,169 @@ fn render_diffview(f: &mut Frame, orig_area: Rect, changed_area: Rect, ctrl: &mu
             } else {
                 "(select a file)"
             };
-            render_placeholder_pane(f, orig_area, &orig_label, msg, ctrl);
-            render_placeholder_pane(f, changed_area, &changed_label, msg, ctrl);
+            render_placeholder_pane(f, orig_content, msg);
+            render_placeholder_pane(f, changed_content, msg);
         }
     }
 
     if scrollbar_needed {
-        render_scrollbar(f, changed_area, ctrl);
+        render_scrollbar(f, changed_content, ctrl);
     }
+}
+
+/// Shared file header: status + path (or old → new) on the left, line counts
+/// and the horizontal-scroll hint on the right.
+fn render_diff_file_header(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
+    let left = match &ctrl.diff_file {
+        Some(file) => {
+            let path = if file.status == Status::Renamed {
+                file.old_path
+                    .as_deref()
+                    .map(|old| format!("{} → {}", old, file.path))
+                    .unwrap_or_else(|| file.path.clone())
+            } else {
+                file.path.clone()
+            };
+            vec![
+                Span::raw(" "),
+                Span::styled(
+                    file.status.letter(),
+                    Style::default()
+                        .fg(styles::status_fg(file.status))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(path, styles::header_style()),
+            ]
+        }
+        None => vec![Span::styled(
+            " (no file selected)",
+            Style::default().fg(styles::DIM),
+        )],
+    };
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(file) = &ctrl.diff_file {
+        right.push(Span::styled(
+            format!("+{}", file.added),
+            Style::default().fg(styles::ADDED_FG),
+        ));
+        right.push(Span::raw(" "));
+        right.push(Span::styled(
+            format!("-{}", file.deleted),
+            Style::default().fg(styles::DELETED_FG),
+        ));
+        if ctrl.diff_hscroll > 0 {
+            right.push(Span::raw("  "));
+            right.push(Span::styled(
+                format!("⇆ {}", ctrl.diff_hscroll),
+                Style::default().fg(styles::DIM),
+            ));
+        }
+    }
+
+    let width = area.width as usize;
+    let right_w: usize = right.iter().map(|s| s.width()).sum();
+    let show_right = right_w > 0 && width > right_w + 18;
+    let avail = if show_right {
+        width.saturating_sub(right_w + 2)
+    } else {
+        width
+    };
+    let mut spans = truncate_spans(left, avail);
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    if used < avail {
+        spans.push(Span::raw(" ".repeat(avail - used)));
+    }
+    if show_right {
+        spans.push(Span::raw(" "));
+        spans.extend(right);
+        spans.push(Span::raw(" "));
+    }
+    let spans = pad_spans(spans, width);
+    f.render_widget(
+        Clear,
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
+}
+
+/// One side's label row: ` HEAD ────────`. The active pane's label is bright,
+/// the inactive one dim; the trailing rule keeps the header readable without a
+/// filled background band.
+fn render_side_label(f: &mut Frame, area: Rect, y: u16, label: &str, active: bool) {
+    if area.width == 0 {
+        return;
+    }
+    let width = area.width as usize;
+    let text = truncate(&format!(" {} ", label), width);
+    let used = UnicodeWidthStr::width(text.as_str());
+    let fg = if active {
+        styles::HEADER_FG
+    } else {
+        styles::DIM
+    };
+    let mut style = Style::default().fg(fg);
+    if active {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    let mut spans = vec![Span::styled(text, style)];
+    let remaining = width.saturating_sub(used);
+    if remaining > 0 {
+        spans.push(Span::styled(
+            "─".repeat(remaining),
+            Style::default().fg(styles::DIM),
+        ));
+    }
+    f.render_widget(
+        Clear,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        },
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        },
+    );
 }
 
 /// Bright vertical bar over a divider while it is hovered or dragged, so the
 /// resizable seam is discoverable.
 fn render_divider_highlight(f: &mut Frame, x: u16, y: u16, height: u16, dragging: bool) {
-    // Leave the pane's top/bottom border rows intact so rounded corners stay
-    // rounded; the highlight only spans the vertical edges.
-    if height <= 2 {
-        return;
-    }
-    let fg = if dragging { styles::ACTIVE_BORDER } else { styles::HINT };
-    let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
-    for i in 1..height - 1 {
-        let cell = Rect { x, y: y.saturating_add(i), width: 1, height: 1 };
-        f.render_widget(Paragraph::new("│").style(style), cell);
-    }
-}
-
-fn pane_title(label: &str, file: &ChangedFile) -> String {
-    let rename = file.old_path.as_deref().unwrap_or("");
-    if !rename.is_empty() && file.status == Status::Renamed {
-        format!("{} · {} → {}", label, rename, file.path)
+    let fg = if dragging {
+        styles::ACTIVE_BORDER
     } else {
-        format!("{} · {}", label, file.path)
+        styles::HINT
+    };
+    let style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
+    for i in 0..height {
+        let cell = Rect {
+            x,
+            y: y.saturating_add(i),
+            width: 1,
+            height: 1,
+        };
+        f.render_widget(Paragraph::new("│").style(style), cell);
     }
 }
 
@@ -956,86 +1463,61 @@ fn diff_status(ctrl: &Controller<'_>) -> String {
     }
     let line = format!("行 {}/{}", ctrl.diff_cursor + 1, ctrl.diff_rows.len());
     if ctrl.hunk_count > 0 {
-        format!("{line} hunk {}/{}", ctrl.hunk_idx, ctrl.hunk_count)
+        format!("{line} · hunk {}/{}", ctrl.hunk_idx, ctrl.hunk_count)
     } else {
         line
     }
 }
 
-fn render_diff_pane(f: &mut Frame, area: Rect, label: &str, is_original: bool, ctrl: &Controller<'_>) {
-    let is_active = ctrl.focus == Focus::Diff;
-    let border_fg = if is_active { styles::ACTIVE_BORDER } else { styles::INACTIVE_BORDER };
-    let block = Block::default()
-        .title(format!(" {} ", label))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_fg))
-        .border_type(BorderType::Rounded);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let height = inner.height.saturating_sub(1) as usize;
-    let content_w = inner.width.saturating_sub(10) as usize;
-    let row_rect_w = inner.width.saturating_sub(2);
-
-    let mut real = ctrl.diff_vscroll;
-    let mut screen = 0usize;
-    while screen < height && real < ctrl.diff_rows.len() {
-        // fold long unchanged runs (unless cursor is inside)
-        if ctrl.fold_unchanged && ctrl.is_unchanged_row(real) {
-            let mut start = real;
-            while start > 0 && ctrl.is_unchanged_row(start - 1) {
-                start -= 1;
+fn render_diff_pane(
+    f: &mut Frame,
+    area: Rect,
+    is_original: bool,
+    ctrl: &Controller<'_>,
+    gutter: usize,
+) {
+    let projected = ctrl.projected_rows();
+    let height = area.height as usize;
+    let start_screen = projected
+        .iter()
+        .position(|r| matches!(r, ProjectedRow::Content(i) if *i == ctrl.diff_vscroll))
+        .or_else(|| {
+            projected
+                .iter()
+                .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= ctrl.diff_vscroll))
+        })
+        .unwrap_or(0);
+    for screen in 0..height {
+        let Some(row) = projected.get(start_screen + screen) else {
+            break;
+        };
+        match row {
+            ProjectedRow::Content(real) => {
+                render_diff_row(f, area, gutter, *real, screen, is_original, ctrl);
             }
-            let mut end = real;
-            while end < ctrl.diff_rows.len() && ctrl.is_unchanged_row(end) {
-                end += 1;
-            }
-            let run_len = end - start;
-            let cursor_in_run = ctrl.diff_cursor >= start && ctrl.diff_cursor < end;
-            if run_len > crate::controller::FOLD_MIN && !cursor_in_run {
-                render_diff_row(f, inner, content_w, start, screen, is_original, ctrl);
-                screen += 1;
-                if screen >= height {
-                    break;
-                }
-                let marker = format!("⋯ {} 行未改动", run_len - 2);
-                let line = Line::from(vec![
-                    Span::styled(format!("{:>3} ", ""), Style::default().fg(styles::DIM)),
-                    Span::styled(" ", Style::default().fg(styles::DIM)),
-                    Span::styled(marker, Style::default().fg(styles::DIM)),
-                ]);
-                f.render_widget(
-                    line,
-                    Rect { x: inner.x + 1, y: inner.y + 1 + screen as u16, width: row_rect_w, height: 1 },
-                );
-                screen += 1;
-                if screen >= height {
-                    break;
-                }
-                render_diff_row(f, inner, content_w, end - 1, screen, is_original, ctrl);
-                screen += 1;
-                real = end;
-                continue;
+            ProjectedRow::Fold { hidden } => {
+                render_fold_row(f, area, gutter, *hidden, screen);
             }
         }
-        render_diff_row(f, inner, content_w, real, screen, is_original, ctrl);
-        screen += 1;
-        real += 1;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_diff_row(
     f: &mut Frame,
-    inner: Rect,
-    content_w: usize,
+    area: Rect,
+    gutter: usize,
     real: usize,
     screen: usize,
     is_original: bool,
     ctrl: &Controller<'_>,
 ) {
     let row = &ctrl.diff_rows[real];
-    let cell = if is_original { &row.original } else { &row.changed };
+    let cell = if is_original {
+        &row.original
+    } else {
+        &row.changed
+    };
     let Some(cell) = cell else { return };
     let kind = cell.kind;
     let marker = match kind {
@@ -1046,19 +1528,56 @@ fn render_diff_row(
     let (fg, bg, emph_bg) = match kind {
         LineKind::Delete => (Color::White, styles::DEL_BG, styles::INLINE_DEL_BG),
         LineKind::Insert => (Color::White, styles::ADD_BG, styles::INLINE_ADD_BG),
-        LineKind::Equal => (Color::White, Color::Reset, Color::Reset),
+        LineKind::Equal => (Color::Reset, Color::Reset, Color::Reset),
     };
+    let local_w = area.width.saturating_sub((gutter + 2) as u16) as usize;
+    let content_w = local_w;
     let is_cursor = ctrl.focus == Focus::Diff && real == ctrl.diff_cursor;
-    let mut spans = content_spans(cell, fg, bg, emph_bg, content_w, ctrl.diff_hscroll, ctrl.search.as_deref());
-    let line_num = format!("{:>3} ", cell.num);
+    let mut spans = content_spans(
+        cell,
+        fg,
+        bg,
+        emph_bg,
+        content_w,
+        ctrl.diff_hscroll,
+        ctrl.search.as_deref(),
+    );
+    // Paint the rest of the row with the line background. Without this, the
+    // wider pane leaves a default (often black) strip to the right of short
+    // changed lines whenever the divider is dragged.
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    if used < content_w {
+        spans.push(Span::styled(
+            " ".repeat(content_w - used),
+            Style::default().bg(bg),
+        ));
+    }
+    let line_num = format!("{:>width$} ", cell.num, width = gutter);
     let marker_color = match kind {
         LineKind::Delete => Color::Red,
         LineKind::Insert => Color::Green,
         LineKind::Equal => Color::DarkGray,
     };
     if is_cursor {
-        spans.insert(0, Span::styled(line_num, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
-        spans.insert(1, Span::styled(marker, Style::default().fg(marker_color).add_modifier(Modifier::BOLD).bg(styles::CURSOR_BG)));
+        spans.insert(
+            0,
+            Span::styled(
+                line_num,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+        spans.insert(
+            1,
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(marker_color)
+                    .add_modifier(Modifier::BOLD)
+                    .bg(styles::CURSOR_BG),
+            ),
+        );
         // give every content span the cursor background
         for s in spans.iter_mut().skip(2) {
             let st = s.style;
@@ -1067,11 +1586,52 @@ fn render_diff_row(
         }
     } else {
         spans.insert(0, Span::styled(line_num, Style::default().fg(styles::DIM)));
-        spans.insert(1, Span::styled(marker, Style::default().fg(marker_color).add_modifier(Modifier::BOLD)));
+        spans.insert(
+            1,
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(marker_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
     }
     let line = Line::from(spans);
-    let y = inner.y + 1 + screen as u16;
-    f.render_widget(line, Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 });
+    let y = area.y + screen as u16;
+    f.render_widget(
+        line,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        },
+    );
+}
+
+/// The `⋯ N 行未改动` marker row for a folded unchanged run.
+fn render_fold_row(f: &mut Frame, area: Rect, gutter: usize, hidden: usize, screen: usize) {
+    let line = Line::from(vec![
+        Span::styled(
+            format!("{:>width$} ", "", width = gutter),
+            Style::default().fg(styles::DIM),
+        ),
+        Span::styled(" ", Style::default().fg(styles::DIM)),
+        Span::styled(
+            format!("⋯ {} 行未改动", hidden),
+            Style::default().fg(styles::DIM),
+        ),
+    ]);
+    let y = area.y + screen as u16;
+    f.render_widget(
+        line,
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        },
+    );
 }
 
 /// Builds content spans for a diff cell, handling inline fragments,
@@ -1103,7 +1663,8 @@ fn content_spans(
         let seg_w = UnicodeWidthStr::width(seg);
         let remaining = avail.saturating_sub(used);
         let style = if emph {
-            Style::default().fg(fg)
+            Style::default()
+                .fg(fg)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 .bg(emph_bg)
         } else {
@@ -1124,46 +1685,7 @@ fn content_spans(
         && !query.is_empty()
         && !out.is_empty()
     {
-        let q = query.to_lowercase();
-        let mut expanded: Vec<Span<'static>> = Vec::new();
-        for span in out {
-            let text = span.content.as_ref();
-            let lower = text.to_lowercase();
-            let mut start = 0;
-            let mut rest = lower.as_str();
-            let base = span.style;
-            loop {
-                match rest.find(&q) {
-                    Some(pos) => {
-                        let match_start = start + pos;
-                        let match_end = match_start + q.len();
-                        if match_start > start {
-                            expanded.push(Span::styled(
-                                text[start..match_start].to_string(),
-                                base,
-                            ));
-                        }
-                        expanded.push(Span::styled(
-                            text[match_start..match_end].to_string(),
-                            base.bg(styles::SEARCH_BG),
-                        ));
-                        start = match_end;
-                        rest = &lower[match_end..];
-                        // avoid matching empty query at end
-                        if match_end >= lower.len() {
-                            break;
-                        }
-                    }
-                    None => {
-                        if start < text.len() {
-                            expanded.push(Span::styled(text[start..].to_string(), base));
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        out = expanded;
+        out = highlight_matches(out, query);
     }
     // highlight trailing whitespace in the final rendered text
     if let Some(last) = out.last_mut() {
@@ -1180,68 +1702,138 @@ fn content_spans(
     out
 }
 
+/// Case-insensitive match highlighting that is safe for Unicode: lowercase
+/// forms can change byte length (e.g. `İ` → `i̇`), so map every lowered byte
+/// back to an original char boundary before slicing.
+fn highlight_matches(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return spans;
+    }
+    let mut expanded: Vec<Span<'static>> = Vec::new();
+    for span in spans {
+        let text = span.content.as_ref();
+        let base = span.style;
+        let mut lower = String::with_capacity(text.len());
+        let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+        for (idx, ch) in text.char_indices() {
+            let l = ch.to_lowercase().to_string();
+            for _ in 0..l.len() {
+                map.push(idx);
+            }
+            lower.push_str(&l);
+        }
+        map.push(text.len());
+
+        let mut lower_start = 0usize;
+        let mut orig_start = 0usize;
+        while lower_start < lower.len() {
+            let Some(pos) = lower[lower_start..].find(&q) else {
+                break;
+            };
+            let ms = lower_start + pos;
+            let me = ms + q.len();
+            let os = map[ms.min(map.len() - 1)].max(orig_start);
+            let oe = map[me.min(map.len() - 1)];
+            if os > orig_start {
+                expanded.push(Span::styled(text[orig_start..os].to_string(), base));
+            }
+            if oe > os {
+                expanded.push(Span::styled(
+                    text[os..oe].to_string(),
+                    base.bg(styles::SEARCH_BG),
+                ));
+                orig_start = oe;
+            }
+            lower_start = me;
+        }
+        if orig_start < text.len() {
+            expanded.push(Span::styled(text[orig_start..].to_string(), base));
+        }
+    }
+    expanded
+}
+
 fn render_scrollbar(f: &mut Frame, pane: Rect, ctrl: &Controller<'_>) {
-    let total = ctrl.diff_rows.len();
+    if pane.width == 0 || pane.height == 0 {
+        return;
+    }
+    let (total, start) = ctrl.projected_metrics();
     let viewport = ctrl.diff_viewport.max(1);
     if total <= viewport {
         return;
     }
-    // draw inside the right pane, one column left of its right border
-    let x = pane.x + pane.width.saturating_sub(3);
-    let track_h = (pane.height.saturating_sub(2)) as usize;
-    let max_scroll = total.saturating_sub(viewport);
-    let ratio = ctrl.diff_vscroll as f64 / max_scroll as f64;
+    // editor-style: a one-column bar hugging the right edge of the changed pane
+    let x = pane.x + pane.width.saturating_sub(1);
+    let track_h = pane.height as usize;
+    let max_scroll = total.saturating_sub(viewport).max(1);
+    let ratio = start.min(max_scroll) as f64 / max_scroll as f64;
     let thumb_h = (viewport as f64 / total as f64 * track_h as f64).max(1.0);
     let top = (ratio * (track_h as f64 - thumb_h)).round() as usize;
     for i in 0..track_h {
-        let bar_y = pane.y + 1 + i as u16;
+        let bar_y = pane.y + i as u16;
         let is_bar = (i as f64) >= top as f64 && (i as f64) < top as f64 + thumb_h;
         let ch = if is_bar { "█" } else { "░" };
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(ch, Style::default().fg(styles::DIM)))),
-            Rect { x, y: bar_y, width: 1, height: 1 },
+            Paragraph::new(Line::from(Span::styled(
+                ch,
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x,
+                y: bar_y,
+                width: 1,
+                height: 1,
+            },
         );
     }
 }
 
-fn render_placeholder_pane(f: &mut Frame, area: Rect, label: &str, msg: &str, ctrl: &Controller<'_>) {
-    let is_active = ctrl.focus == Focus::Diff;
-    let border_fg = if is_active { styles::ACTIVE_BORDER } else { styles::INACTIVE_BORDER };
-    let block = Block::default()
-        .title(format!(" {} ", label))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_fg))
-        .border_type(BorderType::Rounded);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+fn render_placeholder_pane(f: &mut Frame, area: Rect, msg: &str) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let msg = Line::from(Span::styled(msg, Style::default().fg(styles::DIM)));
-    let y = inner.y + inner.height.saturating_div(2);
+    let y = area.y + area.height.saturating_div(2);
     f.render_widget(
         Paragraph::new(msg).alignment(ratatui::layout::Alignment::Center),
-        Rect { x: inner.x, y, width: inner.width, height: 1 },
+        Rect {
+            x: area.x,
+            y,
+            width: area.width,
+            height: 1,
+        },
     );
 }
 
 // ------------------------------------------------------------- statusbar
 
 fn render_statusbar(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
+    f.render_widget(Clear, area);
     let mut left: Vec<Span> = Vec::new();
-    let mode_tag = match ctrl.mode {
-        ComparisonMode::WorkingVsHead => "[模式A]",
-        ComparisonMode::StagedVsHead => "[模式B]",
-        ComparisonMode::StagedVsWorking => "[模式C]",
-        ComparisonMode::CommitVsHead => "[模式D]",
-    };
-    left.push(Span::styled(mode_tag, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+    left.push(Span::styled(
+        format!("[{}]", ctrl.mode.letter()),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
     left.push(Span::raw(" "));
     if ctrl.loading {
-        left.push(Span::styled("loading...", Style::default().fg(Color::Yellow)));
+        left.push(Span::styled(
+            "loading...",
+            Style::default().fg(Color::Yellow),
+        ));
     } else if !ctrl.status.is_empty() {
-        left.push(Span::styled(&ctrl.status, Style::default().fg(Color::Red)));
+        let color = if ctrl.status_is_error {
+            styles::STATUS_ERR
+        } else {
+            styles::STATUS_OK
+        };
+        left.push(Span::styled(&ctrl.status, Style::default().fg(color)));
     } else if let Some(file) = &ctrl.diff_file {
         left.push(Span::styled(
             format!("{}  ", file.path),
-            Style::default().fg(Color::White),
+            Style::default().fg(Color::Reset),
         ));
         left.push(Span::styled(
             format!("+{} -{}", file.added, file.deleted),
@@ -1268,50 +1860,85 @@ fn render_statusbar(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
             ));
         }
     } else {
-        left.push(Span::styled("select a file", Style::default().fg(styles::DIM)));
+        left.push(Span::styled("未选中文件", Style::default().fg(styles::DIM)));
     }
 
-    // right-aligned hint block
+    // right-aligned hint block, contextual to focus
     let mut right: Vec<Span> = Vec::new();
     if let Some(f) = &ctrl.filter {
         // while filtering, show the input after the status info
         left.push(Span::styled(" │ ", styles::status_sep_style()));
         left.push(Span::styled(
             format!("/ {}", f),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ));
-        right.push(Span::styled("│ [Esc]", styles::key_style()));
-        right.push(Span::styled("取消", Style::default().fg(styles::DIM)));
+        right.push(Span::styled("│ [Enter]确认 [Esc]取消", styles::key_style()));
     } else if let Some(g) = &ctrl.goto {
         left.push(Span::styled(" │ ", styles::status_sep_style()));
         left.push(Span::styled(
-            format!("跳到行: {}", g),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            format!("跳到变更侧行: {}", g),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ));
         right.push(Span::styled("│ [Enter]跳转 [Esc]取消", styles::key_style()));
     } else if let Some(q) = &ctrl.search {
         left.push(Span::styled(" │ ", styles::status_sep_style()));
         left.push(Span::styled(
             format!("搜索: {}", q),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ));
-        right.push(Span::styled("│ [Esc]结束", styles::key_style()));
+        right.push(Span::styled("│ [Enter]确认 [Esc]结束", styles::key_style()));
     } else {
-        let hints: [(&str, &str); 12] = [
-            ("Tab", "焦点"),
-            ("b", "列表"),
-            ("1-4", "模式"),
-            ("↑↓", "移动"),
-            ("Pg", "翻页"),
-            ("g/f", "跳转/搜索"),
-            ("w", "忽略空白"),
-            ("s", "排序"),
-            ("n/m", "hunk"),
-            ("z", "折叠"),
-            ("?", "帮助"),
-            ("q", "退出"),
-        ];
-        for (k, d) in hints.iter() {
+        let mut hints: Vec<(&str, &str)> = if ctrl.focus == Focus::FileList {
+            vec![
+                ("↑↓", "文件"),
+                ("→←", "展开"),
+                ("Enter", "对比"),
+                ("/", "过滤"),
+                ("s", "排序"),
+                ("b", "列表"),
+                ("Tab", "焦点"),
+                ("?", "帮助"),
+            ]
+        } else {
+            vec![
+                ("↑↓", "行"),
+                ("Pg", "翻页"),
+                ("n/m", "hunk"),
+                ("z", "折叠"),
+                ("g/f", "跳转/搜索"),
+                ("w", "空白"),
+                ("Tab", "焦点"),
+                ("?", "帮助"),
+            ]
+        };
+        let w = area.width as usize;
+        let max_hints = if w >= 150 {
+            8
+        } else if w >= 110 {
+            6
+        } else if w >= 80 {
+            5
+        } else if w >= 60 {
+            3
+        } else {
+            1
+        };
+        if hints.len() > max_hints {
+            // `?` is always the last hint; keep it while trimming the rest
+            let help = hints.pop().unwrap();
+            hints.truncate(max_hints.saturating_sub(1));
+            hints.push(help);
+        }
+        for (i, (k, d)) in hints.iter().enumerate() {
+            if i > 0 {
+                right.push(Span::raw(" "));
+            }
             right.push(Span::styled(format!("[{}]", k), styles::key_style()));
             right.push(Span::styled(*d, Style::default().fg(styles::DIM)));
         }
@@ -1321,7 +1948,7 @@ fn render_statusbar(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
     let right_w: usize = right.iter().map(|s| s.width()).sum();
     let w = area.width as usize;
     if right_w == 0 {
-        f.render_widget(Line::from(spans), area);
+        f.render_widget(Line::from(pad_spans(spans, w)), area);
         return;
     }
     // The right hint block is always anchored at the right edge. When the left
@@ -1338,6 +1965,7 @@ fn render_statusbar(f: &mut Frame, area: Rect, ctrl: &Controller<'_>) {
         out.push(Span::raw(" ".repeat(avail - used)));
     }
     out.extend(right);
+    let out = pad_spans(out, w);
     f.render_widget(Line::from(out), area);
 }
 
@@ -1364,6 +1992,16 @@ fn truncate_spans<'a>(spans: Vec<Span<'a>>, avail: usize) -> Vec<Span<'a>> {
     out
 }
 
+/// Append spaces so the span run covers the full row; prevents stale cells when
+/// the row's text gets shorter.
+fn pad_spans<'a>(mut spans: Vec<Span<'a>>, width: usize) -> Vec<Span<'a>> {
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    if used < width {
+        spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    spans
+}
+
 // ------------------------------------------------------------- overlays
 
 fn clear_area(f: &mut Frame, area: Rect) {
@@ -1382,6 +2020,7 @@ fn commit_picker_height(commits_len: usize, area_height: u16) -> u16 {
     ((commits_len.min(MAX_ROWS) as u16) + 5)
         .min(area_height.saturating_sub(4))
         .max(7)
+        .min(area_height.max(1))
 }
 
 fn render_commit_picker(
@@ -1420,16 +2059,20 @@ fn render_commit_picker(
 
     // list columns plus a right-hand preview pane
     let list_w = MARKER_W + HASH_W + DATE_W + max_author + max_refs + SCROLL_W + max_text;
-    let width = ((list_w + GAP + MIN_PREVIEW_W + 2) as u16)
-        .min(area.width.saturating_sub(4))
-        .max(60);
+    let max_w = area.width.saturating_sub(2).max(1);
+    let width = ((list_w + GAP + MIN_PREVIEW_W + 2) as u16).min(max_w);
     let height = commit_picker_height(commits.len(), area.height);
-    let x = area.x + area.width.saturating_div(2) - width.saturating_div(2);
-    let y = area.y + area.height.saturating_div(2) - height.saturating_div(2);
-    let panel = Rect { x, y, width, height };
+    let x = area.x + area.width.saturating_sub(width).saturating_div(2);
+    let y = area.y + area.height.saturating_sub(height).saturating_div(2);
+    let panel = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
     clear_area(f, panel);
     let block = Block::default()
-        .title(" 选择 commit (HEAD ↔ 选中) ")
+        .title(" 选择 commit (选中 → HEAD) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .border_type(BorderType::Rounded);
@@ -1437,8 +2080,16 @@ fn render_commit_picker(
     f.render_widget(block, panel);
     if commits.is_empty() {
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled("(no commits)", Style::default().fg(styles::DIM)))),
-            Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 },
+            Paragraph::new(Line::from(Span::styled(
+                "(no commits)",
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x: inner.x,
+                y: inner.y + 1,
+                width: inner.width,
+                height: 1,
+            },
         );
         return 0;
     }
@@ -1449,15 +2100,28 @@ fn render_commit_picker(
         .clamp(MIN_PREVIEW_W, 64)
         .min(inner_w.saturating_sub(50));
     let left_w = inner_w.saturating_sub(preview_w + GAP);
-    let list_rect = Rect { x: inner.x, y: inner.y, width: left_w as u16, height: inner.height };
+    let list_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: left_w as u16,
+        height: inner.height,
+    };
     render_commit_list(f, list_rect, commits, cursor);
 
     // vertical separator between the two panes
     let sep_x = inner.x + left_w as u16;
     for i in 0..inner.height {
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled("│", Style::default().fg(styles::DIM)))),
-            Rect { x: sep_x, y: inner.y + i, width: 1, height: 1 },
+            Paragraph::new(Line::from(Span::styled(
+                "│",
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x: sep_x,
+                y: inner.y + i,
+                width: 1,
+                height: 1,
+            },
         );
     }
 
@@ -1467,7 +2131,8 @@ fn render_commit_picker(
         width: preview_w as u16,
         height: inner.height,
     };
-    let max_scroll = render_commit_preview(f, preview_rect, commits, cursor, preview, preview_scroll);
+    let max_scroll =
+        render_commit_preview(f, preview_rect, commits, cursor, preview, preview_scroll);
 
     let hint = "↑↓ 选择  PgUp/PgDn 预览  Enter 确认  Esc 关闭";
     let hint_w = UnicodeWidthStr::width(hint);
@@ -1477,7 +2142,12 @@ fn render_commit_picker(
             format!("{}{}", " ".repeat(pad as usize), hint),
             Style::default().fg(styles::DIM),
         ))),
-        Rect { x: inner.x, y: inner.y + inner.height.saturating_sub(2), width: inner.width, height: 1 },
+        Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(2),
+            width: inner.width,
+            height: 1,
+        },
     );
     max_scroll
 }
@@ -1510,7 +2180,9 @@ fn render_commit_list(f: &mut Frame, rect: Rect, commits: &[CommitEntry], cursor
 
     let visible = (rect.height.saturating_sub(3)) as usize;
     let max_start = commits.len().saturating_sub(visible);
-    let start = cursor.saturating_sub(visible.saturating_sub(1)).min(max_start);
+    let start = cursor
+        .saturating_sub(visible.saturating_sub(1))
+        .min(max_start);
 
     for i in 0..visible {
         let idx = start + i;
@@ -1520,7 +2192,10 @@ fn render_commit_list(f: &mut Frame, rect: Rect, commits: &[CommitEntry], cursor
         let c = &commits[idx];
         let selected = idx == cursor;
         let style = if selected {
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD).bg(styles::SELECTED_BG)
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+                .bg(styles::SELECTED_BG)
         } else {
             Style::default()
         };
@@ -1529,12 +2204,26 @@ fn render_commit_list(f: &mut Frame, rect: Rect, commits: &[CommitEntry], cursor
             Span::styled(marker, style),
             Span::styled(format!(" {} ", c.short_hash), style.fg(Color::Cyan)),
             Span::styled(pad_right(&truncate(&c.title, title_w), title_w), style),
-            Span::styled(pad_right(&truncate(&c.refs, max_refs), max_refs), style.fg(Color::Magenta)),
+            Span::styled(
+                pad_right(&truncate(&c.refs, max_refs), max_refs),
+                style.fg(Color::Magenta),
+            ),
             Span::styled(pad_right(&c.date, DATE_W), style.fg(styles::DIM)),
-            Span::styled(pad_right(&truncate(&c.author, max_author), max_author), style.fg(styles::DIM)),
+            Span::styled(
+                pad_right(&truncate(&c.author, max_author), max_author),
+                style.fg(styles::DIM),
+            ),
             Span::styled(" ".repeat(SCROLL_W), style),
         ]);
-        f.render_widget(line, Rect { x: rect.x + 1, y: rect.y + 1 + i as u16, width: rect.width.saturating_sub(2), height: 1 });
+        f.render_widget(
+            line,
+            Rect {
+                x: rect.x + 1,
+                y: rect.y + 1 + i as u16,
+                width: rect.width.saturating_sub(2),
+                height: 1,
+            },
+        );
     }
 
     if commits.len() > visible {
@@ -1559,18 +2248,39 @@ fn render_commit_preview(
     preview: Option<&str>,
     preview_scroll: usize,
 ) -> usize {
-    let c = &commits[cursor];
+    let Some(c) = commits.get(cursor) else {
+        return 0;
+    };
     let width = rect.width.saturating_sub(2) as usize;
     let header = Line::from(vec![
-        Span::styled(format!(" {} ", c.short_hash), Style::default().fg(Color::Cyan)),
-        Span::styled(format!(" {}  {}", c.date, c.author), Style::default().fg(styles::DIM)),
+        Span::styled(
+            format!(" {} ", c.short_hash),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            format!(" {}  {}", c.date, c.author),
+            Style::default().fg(styles::DIM),
+        ),
     ]);
-    f.render_widget(header, Rect { x: rect.x + 1, y: rect.y, width: rect.width.saturating_sub(2), height: 1 });
+    f.render_widget(
+        header,
+        Rect {
+            x: rect.x + 1,
+            y: rect.y,
+            width: rect.width.saturating_sub(2),
+            height: 1,
+        },
+    );
 
     let Some(msg) = preview else {
         f.render_widget(
             Line::from(Span::styled(" 加载中…", Style::default().fg(styles::DIM))),
-            Rect { x: rect.x + 1, y: rect.y + 1, width: width as u16, height: 1 },
+            Rect {
+                x: rect.x + 1,
+                y: rect.y + 1,
+                width: width as u16,
+                height: 1,
+            },
         );
         return 0;
     };
@@ -1588,13 +2298,20 @@ fn render_commit_preview(
     let start = preview_scroll.min(max_scroll);
     for (i, (text, is_subject)) in rows.iter().enumerate().skip(start).take(avail) {
         let style = if *is_subject {
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(styles::DIM)
         };
         f.render_widget(
             Line::from(Span::styled(text.as_str(), style)),
-            Rect { x: rect.x + 1, y: rect.y + 1 + (i - start) as u16, width: width as u16, height: 1 },
+            Rect {
+                x: rect.x + 1,
+                y: rect.y + 1 + (i - start) as u16,
+                width: width as u16,
+                height: 1,
+            },
         );
     }
     if rows.len() > avail {
@@ -1609,7 +2326,13 @@ fn render_commit_preview(
     max_scroll
 }
 
-fn render_commit_preview_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: usize, start: usize) {
+fn render_commit_preview_scrollbar(
+    f: &mut Frame,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    start: usize,
+) {
     let h = area.height as usize;
     let pos = if total <= visible {
         0.0
@@ -1625,8 +2348,16 @@ fn render_commit_preview_scrollbar(f: &mut Frame, area: Rect, total: usize, visi
             "░"
         };
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(ch, Style::default().fg(styles::DIM)))),
-            Rect { x: area.x, y: area.y + i as u16, width: 1, height: 1 },
+            Paragraph::new(Line::from(Span::styled(
+                ch,
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x: area.x,
+                y: area.y + i as u16,
+                width: 1,
+                height: 1,
+            },
         );
     }
 }
@@ -1671,8 +2402,16 @@ fn render_commit_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: usi
             "░"
         };
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(ch, Style::default().fg(styles::DIM)))),
-            Rect { x: area.x, y: area.y + i as u16, width: 1, height: 1 },
+            Paragraph::new(Line::from(Span::styled(
+                ch,
+                Style::default().fg(styles::DIM),
+            ))),
+            Rect {
+                x: area.x,
+                y: area.y + i as u16,
+                width: 1,
+                height: 1,
+            },
         );
     }
 }
@@ -1690,7 +2429,10 @@ fn render_help(f: &mut Frame, area: Rect) {
             rows: &[
                 ("Tab", "切换焦点（文件列表 / 对比区）"),
                 ("b", "显示 / 隐藏文件列表"),
-                ("鼠标拖动", "左右拖动对比区中线调整两栏宽度（Shift+拖动选择文本）"),
+                (
+                    "鼠标拖动",
+                    "左右拖动对比区中线调整两栏宽度（Shift+拖动选择文本）",
+                ),
                 ("4", "进入模式D（上次 commit 对比 / 选择 commit）"),
                 ("1 / 2 / 3 / 4", "切换比较模式 A/B/C/D"),
                 ("r", "刷新"),
@@ -1719,7 +2461,7 @@ fn render_help(f: &mut Frame, area: Rect) {
                 ("PgUp/PgDn", "按页滚动"),
                 ("→ / ←", "水平滚动"),
                 ("n / m", "跳转下一个/上一个 hunk"),
-                ("g", "输入行号跳转"),
+                ("g", "输入行号跳转到变更侧"),
                 ("f", "在 diff 内搜索文本"),
                 ("w", "忽略 / 恢复空白变化"),
                 ("z", "折叠/展开未改动段"),
@@ -1739,15 +2481,20 @@ fn render_help(f: &mut Frame, area: Rect) {
         .map(|(_, d)| UnicodeWidthStr::width(*d))
         .max()
         .unwrap_or(0);
-    let total_rows: usize = groups.iter().map(|g| g.rows.len() + 1).sum::<usize>() + (groups.len() - 1);
+    let total_rows: usize =
+        groups.iter().map(|g| g.rows.len() + 1).sum::<usize>() + (groups.len() - 1);
     let row_w = 2 + key_w + desc_w;
-    let width = ((row_w + INNER_PAD as usize * 2 + 4) as u16)
-        .min(area.width.saturating_sub(4))
-        .max(34);
-    let height = (total_rows as u16 + 4).min(area.height.saturating_sub(2));
-    let x = area.x + area.width.saturating_div(2) - width.saturating_div(2);
-    let y = area.y + area.height.saturating_div(2) - height.saturating_div(2);
-    let panel = Rect { x, y, width, height };
+    let width =
+        ((row_w + INNER_PAD as usize * 2 + 4) as u16).min(area.width.saturating_sub(2).max(1));
+    let height = (total_rows as u16 + 4).min(area.height.saturating_sub(2).max(1));
+    let x = area.x + area.width.saturating_sub(width).saturating_div(2);
+    let y = area.y + area.height.saturating_sub(height).saturating_div(2);
+    let panel = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
     clear_area(f, panel);
     let block = Block::default()
         .title(format!(" {} ", "⌨ 帮助"))
@@ -1761,24 +2508,34 @@ fn render_help(f: &mut Frame, area: Rect) {
     let group_count = groups.len();
     for (gi, group) in groups.iter().enumerate() {
         // group header
-        let header = Line::from(vec![
-            Span::styled(
-                format!(" {} ", group.title),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-        ]);
+        let header = Line::from(vec![Span::styled(
+            format!(" {} ", group.title),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )]);
         f.render_widget(
             header,
-            Rect { x: inner.x + 1, y: inner.y + 1 + row_idx as u16, width: inner.width.saturating_sub(2), height: 1 },
+            Rect {
+                x: inner.x + 1,
+                y: inner.y + 1 + row_idx as u16,
+                width: inner.width.saturating_sub(2),
+                height: 1,
+            },
         );
         row_idx += 1;
         for (k, d) in group.rows.iter() {
             let line = Line::from(vec![
                 Span::styled("  ", Style::default().fg(styles::DIM)),
                 Span::styled(pad_right(k, key_w), styles::key_style()),
-                Span::styled(*d, Style::default().fg(Color::White)),
+                Span::styled(*d, Style::default().fg(Color::Reset)),
             ]);
-            let rect = Rect { x: inner.x + 1, y: inner.y + 1 + row_idx as u16, width: inner.width.saturating_sub(2), height: 1 };
+            let rect = Rect {
+                x: inner.x + 1,
+                y: inner.y + 1 + row_idx as u16,
+                width: inner.width.saturating_sub(2),
+                height: 1,
+            };
             f.render_widget(line, rect);
             row_idx += 1;
         }
@@ -1794,12 +2551,26 @@ fn render_help(f: &mut Frame, area: Rect) {
 /// Whether a string contains any double-width (CJK) character.
 fn wide_str(s: &str) -> bool {
     use unicode_width::UnicodeWidthChar;
-    s.chars().any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
+    s.chars()
+        .any(|ch| UnicodeWidthChar::width(ch).unwrap_or(0) > 1)
 }
 
 /// Number of decimal digits in `n` (for `0` returns 1).
 fn digits(n: usize) -> usize {
     n.max(1).to_string().len()
+}
+
+/// Width of the line-number gutter for the current diff. Grows with the
+/// largest line number instead of assuming three digits.
+fn line_number_width(rows: &[crate::align::AlignedRow]) -> usize {
+    let max = rows
+        .iter()
+        .flat_map(|r| [r.original.as_ref(), r.changed.as_ref()])
+        .flatten()
+        .map(|c| c.num)
+        .max()
+        .unwrap_or(0);
+    digits(max as usize).max(3)
 }
 
 /// Fingerprint of the current overlay state (which panel it covers).
@@ -1808,7 +2579,11 @@ fn overlay_key(c: &Controller<'_>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     match &c.overlay {
         Some(Overlay::Help) => 0u8.hash(&mut h),
-        Some(Overlay::CommitPicker { commits, cursor, preview_scroll }) => {
+        Some(Overlay::CommitPicker {
+            commits,
+            cursor,
+            preview_scroll,
+        }) => {
             1u8.hash(&mut h);
             cursor.hash(&mut h);
             preview_scroll.hash(&mut h);
@@ -1871,6 +2646,29 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", out)
 }
 
+/// Like [`truncate`], but keeps the rightmost columns and puts the ellipsis on
+/// the left. Used for deep tree guides so the filename keeps some room.
+fn truncate_left(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max {
+        return s.to_string();
+    }
+    let mut acc = 0;
+    let mut chars: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let cw = UnicodeWidthStr::width(c.to_string().as_str());
+        if acc + cw > max.saturating_sub(1) {
+            break;
+        }
+        acc += cw;
+        chars.push(c);
+    }
+    chars.reverse();
+    format!("…{}", chars.into_iter().collect::<String>())
+}
+
 fn char_offset_at_width(s: &str, width: usize) -> usize {
     if width == 0 {
         return 0;
@@ -1904,6 +2702,20 @@ fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
+/// Restores the terminal even if the event loop panics. The explicit cleanup in
+/// `run` handles the normal path; this guard is the safety net for unwinding.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        let _ = out.flush();
+        let _ = disable_raw_mode();
+        let _ = execute!(out, LeaveAlternateScreen);
+    }
+}
+
 pub fn run<R: GitRunner>(
     runner: &R,
     root: PathBuf,
@@ -1914,6 +2726,7 @@ pub fn run<R: GitRunner>(
     let mut app = App::new(facade, root, has_commits, initial_commit)?;
 
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     execute!(std::io::stdout(), EnterAlternateScreen)?;
     let stdout = std::io::stdout();
     let backend = CrosstermBackend::new(stdout);
@@ -1926,21 +2739,30 @@ pub fn run<R: GitRunner>(
         // for hover highlight) and SGR coordinates (`?1006h`). Motion tracking
         // means a plain drag goes to the app instead of selecting text; most
         // terminals keep native selection available with Shift + drag.
-        write!(std::io::stdout(), "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h")?;
+        write!(
+            std::io::stdout(),
+            "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+        )?;
         std::io::stdout().flush()?;
         event_loop(&mut terminal, &mut app)
     })();
 
     // restore terminal to its original state: leave raw mode and the alternate
     // screen so the shell prompt renders normally after quitting
-    let _ = write!(std::io::stdout(), "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    let _ = write!(
+        std::io::stdout(),
+        "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+    );
     let _ = std::io::stdout().flush();
     disable_raw_mode()?;
     let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
     result
 }
 
-fn event_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &mut App<'_>) -> Result<()> {
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App<'_>,
+) -> Result<()> {
     // With any-motion mouse tracking enabled, pointer motion produces a
     // constant stream of events. Draw only when the last event actually
     // changed state, so idle motion costs nothing.
@@ -1979,7 +2801,13 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, app: &
         let event = crossterm::event::read()?;
         match event {
             Event::Key(key) => {
-                if key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::NONE && app.ctrl.overlay.is_none() && app.ctrl.filter.is_none() {
+                if key.code == KeyCode::Char('q')
+                    && key.modifiers == KeyModifiers::NONE
+                    && app.ctrl.overlay.is_none()
+                    && app.ctrl.filter.is_none()
+                    && app.ctrl.search.is_none()
+                    && app.ctrl.goto.is_none()
+                {
                     break;
                 }
                 if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
@@ -2023,12 +2851,18 @@ mod width_check {
         // full: all three segments, leaving the minimum filename width
         let full = ListLayout::for_width(31, 1.0);
         assert_eq!(full.reserved, ListLayout::RESERVED_MAX);
-        assert_eq!((full.plus_cols(), full.minus_cols(), full.status_cols()), (5, 5, 7));
+        assert_eq!(
+            (full.plus_cols(), full.minus_cols(), full.status_cols()),
+            (5, 5, 7)
+        );
         assert_eq!(full.name, 12);
         // mid-slide: only the segments that fully fit are drawn
         let mid = ListLayout::for_width(60, 0.5);
         assert_eq!(mid.reserved, 9); // 17 * 0.5 rounds to 9
-        assert_eq!((mid.plus_cols(), mid.minus_cols(), mid.status_cols()), (0, 0, 7));
+        assert_eq!(
+            (mid.plus_cols(), mid.minus_cols(), mid.status_cols()),
+            (0, 0, 7)
+        );
         // on a narrow pane the reserve is capped so the name stays readable
         let capped = ListLayout::for_width(20, 1.0);
         assert_eq!(capped.name, ListLayout::MIN_NAME_W);
@@ -2055,7 +2889,12 @@ mod width_check {
 
     #[test]
     fn pct_at_maps_columns_and_clamps() {
-        let area = Rect { x: 10, y: 0, width: 100, height: 10 };
+        let area = Rect {
+            x: 10,
+            y: 0,
+            width: 100,
+            height: 10,
+        };
         assert_eq!(pct_at(10, area, 0, 100), 0);
         assert_eq!(pct_at(40, area, 0, 100), 30);
         assert_eq!(pct_at(109, area, 0, 100), 99);
@@ -2067,13 +2906,23 @@ mod width_check {
 
     #[test]
     fn pct_at_handles_zero_width() {
-        let area = Rect { x: 5, y: 0, width: 0, height: 0 };
+        let area = Rect {
+            x: 5,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
         assert_eq!(pct_at(5, area, 20, 80), 80);
     }
 
     #[test]
     fn rect_contains_bounds() {
-        let r = Rect { x: 10, y: 5, width: 20, height: 10 };
+        let r = Rect {
+            x: 10,
+            y: 5,
+            width: 20,
+            height: 10,
+        };
         assert!(rect_contains(r, 10, 5));
         assert!(rect_contains(r, 29, 14));
         assert!(!rect_contains(r, 30, 14));
@@ -2136,13 +2985,18 @@ mod width_check {
                     ("PgUp/PgDn", "按页滚动"),
                     ("→ / ←", "水平滚动"),
                     ("n / m", "跳转下一个/上一个 hunk"),
-                    ("g", "输入行号跳转"),
+                    ("g", "输入行号跳转到变更侧"),
                     ("f", "在 diff 内搜索文本"),
                     ("w", "忽略 / 恢复空白变化"),
                 ],
             },
         ];
         let (row_w, _width, inner_avail) = panel_width(&groups);
-        assert!(row_w <= inner_avail, "rows {} exceed inner {} ", row_w, inner_avail);
+        assert!(
+            row_w <= inner_avail,
+            "rows {} exceed inner {} ",
+            row_w,
+            inner_avail
+        );
     }
 }

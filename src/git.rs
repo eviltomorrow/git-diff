@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 
-use crate::model::{ChangedFile, CommitEntry, ComparisonMode, FileSides, SidePair, SideRef, Status};
+use crate::model::{
+    ChangedFile, CommitEntry, ComparisonMode, FileSides, SidePair, SideRef, Status,
+};
 
 pub trait GitRunner {
     fn run(&self, args: &[&str]) -> anyhow::Result<String>;
@@ -23,6 +25,10 @@ impl GitRunner for SystemRunner {
     fn run(&self, args: &[&str]) -> anyhow::Result<String> {
         let out = Command::new("git")
             .current_dir(&self.root)
+            // Keep non-ASCII paths readable. With the default core.quotePath=true
+            // git emits octal-escaped, quoted paths, which then fail to match the
+            // worktree file and render as `"\344\270\255..."`.
+            .args(["-c", "core.quotePath=false"])
             .args(args)
             .output()
             .context("failed to run git")?;
@@ -57,6 +63,11 @@ pub struct GitFacade<'a> {
     runner: &'a dyn GitRunner,
     root: PathBuf,
 }
+
+/// Git's canonical empty tree object id, used as the base when a repository has
+/// no commits yet. Diffing against it makes staged and unstaged tracked files
+/// visible in mode A instead of only untracked files.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// One row of `git diff --numstat`: the new path, optional old path for
 /// renames, added/deleted line counts, and whether the file is binary.
@@ -227,16 +238,21 @@ impl<'a> GitFacade<'a> {
         self.runner.run(args)
     }
 
-    fn changed_files_with(&self, numstat_args: &[&str], status_args: &[&str]) -> anyhow::Result<Vec<ChangedFile>> {
+    fn changed_files_with(
+        &self,
+        numstat_args: &[&str],
+        status_args: &[&str],
+    ) -> anyhow::Result<Vec<ChangedFile>> {
         let numstat = self.run(numstat_args)?;
         let statuses = self.run(status_args)?;
         let rows = parse_numstat(&numstat, true)?;
         let status_rows = parse_name_status(&statuses)?;
 
-        let status_by_path: std::collections::HashMap<String, (Status, Option<String>)> = status_rows
-            .into_iter()
-            .map(|s| (s.path, (s.status, s.old_path)))
-            .collect();
+        let status_by_path: std::collections::HashMap<String, (Status, Option<String>)> =
+            status_rows
+                .into_iter()
+                .map(|s| (s.path, (s.status, s.old_path)))
+                .collect();
 
         let mut files = Vec::new();
         for row in rows {
@@ -271,7 +287,9 @@ impl<'a> GitFacade<'a> {
                 &["diff", "--name-status", "-M"],
             )?,
             ComparisonMode::CommitVsHead => {
-                return Err(anyhow!("changed_files does not accept CommitVsHead; use changed_files_between"))
+                return Err(anyhow!(
+                    "changed_files does not accept CommitVsHead; use changed_files_between"
+                ));
             }
         };
 
@@ -285,20 +303,41 @@ impl<'a> GitFacade<'a> {
             if path.trim().is_empty() {
                 continue;
             }
-            let added = self
-                .read_worktree(path)
-                .map(|c| count_lines(&c) as u64)
-                .unwrap_or(0);
+            let content = self.read_worktree(path).ok();
+            let binary = content.as_deref().is_some_and(is_binary);
+            let added = if binary {
+                0
+            } else {
+                content
+                    .as_deref()
+                    .map(|c| count_lines(c) as u64)
+                    .unwrap_or(0)
+            };
             files.push(ChangedFile {
                 status: Status::Untracked,
                 path: path.to_string(),
                 old_path: None,
                 added,
                 deleted: 0,
-                is_binary: false,
+                is_binary: binary,
             });
         }
         Ok(files)
+    }
+
+    /// Mode A in a repository that has no commits: compare the worktree
+    /// (including staged content) against git's empty tree, so tracked files
+    /// don't disappear just because HEAD doesn't exist yet.
+    pub fn changed_files_from_empty_tree(&self) -> anyhow::Result<Vec<ChangedFile>> {
+        self.changed_files_with(
+            &["diff", "--numstat", "-M", EMPTY_TREE],
+            &["diff", "--name-status", "-M", EMPTY_TREE],
+        )
+    }
+
+    /// Whether the repository has at least one commit (HEAD resolves).
+    pub fn has_commits(&self) -> bool {
+        self.run(&["rev-parse", "--verify", "HEAD"]).is_ok()
     }
 
     pub fn changed_files_between(&self, commit: &str) -> anyhow::Result<Vec<ChangedFile>> {
@@ -330,7 +369,11 @@ impl<'a> GitFacade<'a> {
         match self.run(&["symbolic-ref", "--short", "HEAD"]) {
             Ok(out) => {
                 let name = out.trim();
-                Ok(if name.is_empty() { None } else { Some(name.to_string()) })
+                Ok(if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                })
             }
             Err(_) => Ok(None),
         }
@@ -345,58 +388,85 @@ impl<'a> GitFacade<'a> {
     }
 
     fn read_worktree(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-        std::fs::read(self.root.join(path))
-            .with_context(|| format!("failed to read {}", path))
+        std::fs::read(self.root.join(path)).with_context(|| format!("failed to read {}", path))
     }
 
     fn fetch_side(&self, side: &SideRef, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    match side {
-        SideRef::Worktree => Ok(self.read_worktree(path).ok()),
-        SideRef::Index => self.fetch_ref("", path),
-        SideRef::Head => self.fetch_ref("HEAD", path),
-        SideRef::Commit(c) => self.fetch_ref(c, path),
+        match side {
+            SideRef::Worktree => Ok(self.read_worktree(path).ok()),
+            SideRef::Index => self.fetch_ref("", path),
+            SideRef::Head => self.fetch_ref("HEAD", path),
+            SideRef::Commit(c) => self.fetch_ref(c, path),
+        }
+    }
+
+    pub fn file_sides(
+        &self,
+        mode: ComparisonMode,
+        file: &ChangedFile,
+    ) -> anyhow::Result<FileSides> {
+        if mode == ComparisonMode::CommitVsHead {
+            return Err(anyhow!("use file_sides_between"));
+        }
+        let pair = SidePair::for_mode(mode, None);
+        let origin_path = file.old_path.as_deref().unwrap_or(&file.path);
+        let no_origin = file.status == Status::Added || file.status == Status::Untracked;
+        let no_changed = file.status == Status::Deleted;
+        let original = if no_origin {
+            None
+        } else {
+            self.fetch_side(&pair.original, origin_path)?
+        };
+        let changed = if no_changed {
+            None
+        } else {
+            self.fetch_side(&pair.changed, &file.path)?
+        };
+        Ok(FileSides { original, changed })
+    }
+
+    pub fn file_sides_between(
+        &self,
+        commit: &str,
+        file: &ChangedFile,
+    ) -> anyhow::Result<FileSides> {
+        let origin_path = file.old_path.as_deref().unwrap_or(&file.path);
+        let original = if file.status == Status::Added || file.status == Status::Untracked {
+            None
+        } else {
+            self.fetch_ref(commit, origin_path)?
+        };
+        let changed = if file.status == Status::Deleted {
+            None
+        } else {
+            self.fetch_ref("HEAD", &file.path)?
+        };
+        Ok(FileSides { original, changed })
     }
 }
 
-pub fn file_sides(&self, mode: ComparisonMode, file: &ChangedFile) -> anyhow::Result<FileSides> {
-    if mode == ComparisonMode::CommitVsHead {
-        return Err(anyhow!("use file_sides_between"));
-    }
-    let pair = SidePair::for_mode(mode, None);
-    let origin_path = file.old_path.as_deref().unwrap_or(&file.path);
-    let no_origin = file.status == Status::Added || file.status == Status::Untracked;
-    let no_changed = file.status == Status::Deleted;
-    let original = if no_origin { None } else { self.fetch_side(&pair.original, origin_path)? };
-    let changed = if no_changed { None } else { self.fetch_side(&pair.changed, &file.path)? };
-    Ok(FileSides { original, changed })
-}
-
-pub fn file_sides_between(&self, commit: &str, file: &ChangedFile) -> anyhow::Result<FileSides> {
-    let origin_path = file.old_path.as_deref().unwrap_or(&file.path);
-    let original = if file.status == Status::Added || file.status == Status::Untracked {
-        None
-    } else {
-        self.fetch_ref(commit, origin_path)?
-    };
-    let changed = if file.status == Status::Deleted {
-        None
-    } else {
-        self.fetch_ref("HEAD", &file.path)?
-    };
-    Ok(FileSides { original, changed })
-}
+/// Whether a byte buffer looks binary. Git itself uses a NUL-byte heuristic;
+/// the first 8 KiB is enough to catch the common cases without scanning a
+/// huge untracked file.
+pub fn is_binary(content: &[u8]) -> bool {
+    content[..content.len().min(8000)].contains(&0)
 }
 
 pub fn count_lines(content: &[u8]) -> usize {
-    content
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .count()
+    if content.is_empty() {
+        return 0;
+    }
+    let newlines = content.iter().filter(|&&b| b == b'\n').count();
+    if content.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::count_lines;
+    use super::{count_lines, is_binary};
 
     #[test]
     fn count_lines_counts_nonempty() {
@@ -404,5 +474,16 @@ mod tests {
         assert_eq!(count_lines(b"a\nb\n"), 2);
         assert_eq!(count_lines(b"abc"), 1);
         assert_eq!(count_lines(b""), 0);
+        // blank lines are real lines and must be counted
+        assert_eq!(count_lines(b"a\n\nb\n"), 3);
+        assert_eq!(count_lines(b"\n"), 1);
+        assert_eq!(count_lines(b"\n\n"), 2);
+    }
+
+    #[test]
+    fn binary_detection_uses_nul_bytes() {
+        assert!(!is_binary(b"plain text\n"));
+        assert!(is_binary(b"a\0b"));
+        assert!(is_binary(&[0u8; 10]));
     }
 }

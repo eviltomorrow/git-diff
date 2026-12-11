@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::align::{align_rows, hunk_index, hunk_starts, plain_rows, AlignedRow, LineKind};
+use crate::align::{AlignedRow, LineKind, align_rows, hunk_index, hunk_starts, plain_rows};
 use crate::git::GitFacade;
 use crate::model::{ChangedFile, CommitEntry, ComparisonMode};
 use crate::tree::{self, SortMode, TreeNode, VisibleRow};
@@ -12,7 +12,7 @@ use crate::tree::{self, SortMode, TreeNode, VisibleRow};
 pub const LINE_LIMIT: usize = 50_000;
 pub const FOLD_MIN: usize = 10;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     FileList,
     Diff,
@@ -27,6 +27,14 @@ pub enum Overlay {
         preview_scroll: usize,
     },
     Help,
+}
+
+/// One rendered row in the diff area after unchanged-run folding. `Content`
+/// points at a raw `diff_rows` index; `Fold` is the `⋯ N 行未改动` marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectedRow {
+    Content(usize),
+    Fold { hidden: usize },
 }
 
 /// Per-mode navigation snapshot. Owns the field list and the capture/apply
@@ -105,6 +113,8 @@ pub struct Controller<'a> {
     pub hunk_idx: usize,
     pub hunk_count: usize,
     pub filter: Option<String>,
+    /// Selection to restore when the current filter is cancelled (Esc).
+    filter_restore: Option<Option<String>>,
     /// Diff-internal search buffer (feature `f`), None when not searching.
     pub search: Option<String>,
     /// Line-number jump buffer (feature `g`), None when not active.
@@ -133,6 +143,8 @@ pub struct Controller<'a> {
     pub list_viewport: usize,
     pub loading: bool,
     pub status: String,
+    /// Whether `status` is an error (red) or an informational message (green).
+    pub status_is_error: bool,
 }
 
 impl<'a> Controller<'a> {
@@ -168,6 +180,7 @@ impl<'a> Controller<'a> {
             hunk_idx: 0,
             hunk_count: 0,
             filter: None,
+            filter_restore: None,
             search: None,
             goto: None,
             ignore_whitespace: false,
@@ -184,9 +197,11 @@ impl<'a> Controller<'a> {
             list_viewport: 0,
             loading: false,
             status: String::new(),
+            status_is_error: false,
         };
         if let Some(c) = &ctrl.selected_commit {
-            ctrl.mode_state[ctrl.mode_index(ComparisonMode::CommitVsHead)].selected_commit = Some(c.clone());
+            ctrl.mode_state[ctrl.mode_index(ComparisonMode::CommitVsHead)].selected_commit =
+                Some(c.clone());
         }
         ctrl.branch = ctrl.facade.current_branch().ok().flatten();
         ctrl.reload(false)?;
@@ -196,10 +211,11 @@ impl<'a> Controller<'a> {
     pub fn reload(&mut self, keep_state: bool) -> Result<()> {
         self.loading = true;
         self.status = "loading...".into();
-        let prev = self
-            .files
-            .get(self.cursor_index_into_files())
-            .map(|f| f.path.clone());
+        self.status_is_error = false;
+        // the branch can change while the tool is running (external checkout)
+        self.branch = self.facade.current_branch().ok().flatten();
+        self.has_commits = self.facade.has_commits();
+        let prev = self.selected_path();
         let result = match self.mode {
             ComparisonMode::CommitVsHead => {
                 if let Some(commit) = &self.selected_commit {
@@ -209,7 +225,10 @@ impl<'a> Controller<'a> {
                 }
             }
             ComparisonMode::WorkingVsHead if !self.has_commits => {
-                self.facade.untracked_files()
+                let mut files = self.facade.changed_files_from_empty_tree()?;
+                let untracked = self.facade.untracked_files()?;
+                files.extend(untracked);
+                Ok(files)
             }
             ComparisonMode::WorkingVsHead => {
                 let mut files = self.facade.changed_files(self.mode)?;
@@ -225,51 +244,54 @@ impl<'a> Controller<'a> {
                 self.files = files;
                 self.rebuild_tree();
                 if keep_state {
-                    self.restore_cursor(prev.as_deref());
+                    if !self.restore_selection(prev.as_deref()) {
+                        self.cursor = 0;
+                        self.list_scroll = 0;
+                    }
                 } else {
                     self.cursor = 0;
                     self.list_scroll = 0;
                     self.collapsed.clear();
                 }
                 self.status.clear();
+                self.status_is_error = false;
                 self.load_diff();
                 Ok(())
             }
             Err(e) => {
                 self.status = format!("刷新失败: {}", e);
+                self.status_is_error = true;
                 Ok(())
             }
         }
     }
 
-    fn restore_cursor(&mut self, prev: Option<&str>) {
-        let Some(prev) = prev else {
-            self.cursor = 0;
-            self.list_scroll = 0;
-            return;
-        };
-        let rows = self.visible_rows();
-        match rows.iter().position(|r| match r {
-            VisibleRow::File { file, .. } => file.path == prev,
-            _ => false,
-        }) {
-            Some(idx) => {
-                self.cursor = idx;
-                self.list_scroll = idx.saturating_sub(10);
-            }
-            None => {
-                self.cursor = 0;
-                self.list_scroll = 0;
-            }
-        }
+    /// Path of the selected visible row, file or directory.
+    fn selected_path(&self) -> Option<String> {
+        self.visible_rows().get(self.cursor).map(|r| match r {
+            VisibleRow::File { file, .. } => file.path.clone(),
+            VisibleRow::Dir { path, .. } => path.clone(),
+        })
     }
 
-    fn cursor_index_into_files(&self) -> usize {
+    /// Move the cursor back to `path` (file or directory). Returns false when
+    /// the row no longer exists.
+    fn restore_selection(&mut self, path: Option<&str>) -> bool {
+        let Some(path) = path else {
+            self.cursor = 0;
+            self.list_scroll = 0;
+            return true;
+        };
         let rows = self.visible_rows();
-        if let Some(VisibleRow::File { file, .. }) = rows.get(self.cursor).cloned() {
-            self.files.iter().position(|f| f.path == file.path).unwrap_or(0)
+        if let Some(idx) = rows.iter().position(|r| match r {
+            VisibleRow::File { file, .. } => file.path == path,
+            VisibleRow::Dir { path: p, .. } => p == path,
+        }) {
+            self.cursor = idx;
+            self.list_scroll = idx.saturating_sub(10);
+            true
         } else {
-            0
+            false
         }
     }
 
@@ -313,41 +335,39 @@ impl<'a> Controller<'a> {
             match (key.code, key.modifiers) {
                 (KeyCode::Char(c), KeyModifiers::NONE) => {
                     self.filter.as_mut().unwrap().push(c);
-                    self.cursor = 0;
-                    self.load_diff();
+                    self.preview_first_filtered_file();
                     return;
                 }
                 (KeyCode::Backspace, _) => {
                     self.filter.as_mut().unwrap().pop();
-                    self.cursor = 0;
-                    self.load_diff();
+                    self.preview_first_filtered_file();
                     return;
                 }
                 (KeyCode::Esc, _) => {
                     self.filter = None;
-                    self.cursor = 0;
+                    let restore = self.filter_restore.take().flatten();
+                    if !self.restore_selection(restore.as_deref()) {
+                        self.cursor = 0;
+                        self.list_scroll = 0;
+                    }
                     self.load_diff();
                     return;
                 }
                 (KeyCode::Enter, _) => {
                     // confirm the filter result: exit filter mode and focus the
-                    // diff panel to view the matched file
+                    // diff panel to view the first matched file
                     let filtered = self.visible_rows();
-                    let target = filtered
-                        .iter()
-                        .find_map(|r| match r {
-                            VisibleRow::File { file, .. } => Some(file.path.clone()),
-                            _ => None,
-                        });
+                    let target = filtered.iter().find_map(|r| match r {
+                        VisibleRow::File { file, .. } => Some(file.path.clone()),
+                        _ => None,
+                    });
                     self.filter = None;
+                    let restore = self.filter_restore.take().flatten();
                     if let Some(path) = target {
-                        let rows = self.visible_rows();
-                        if let Some(fi) = rows.iter().position(|r| match r {
-                            VisibleRow::File { file, .. } => file.path == path,
-                            _ => false,
-                        }) {
-                            self.cursor = fi;
-                        }
+                        self.restore_selection(Some(&path));
+                    } else if !self.restore_selection(restore.as_deref()) {
+                        self.cursor = 0;
+                        self.list_scroll = 0;
                     }
                     self.load_diff();
                     if self.diff_file.is_some() {
@@ -365,6 +385,9 @@ impl<'a> Controller<'a> {
                     self.goto.as_mut().unwrap().push(c);
                     return;
                 }
+                // any other printable key is swallowed so it can't trigger a
+                // global shortcut (e.g. `r`) while typing a line number
+                (KeyCode::Char(_), KeyModifiers::NONE) => return,
                 (KeyCode::Backspace, _) => {
                     self.goto.as_mut().unwrap().pop();
                     return;
@@ -376,7 +399,7 @@ impl<'a> Controller<'a> {
                 (KeyCode::Enter, _) => {
                     let line: usize = self.goto.take().unwrap().parse().unwrap_or(0);
                     if line > 0 && !self.diff_rows.is_empty() {
-                        self.diff_cursor = (line - 1).min(self.diff_rows.len() - 1);
+                        self.diff_cursor = self.row_for_line(line);
                         self.focus = Focus::Diff;
                         self.keep_cursor_visible();
                         self.sync_hunk_idx();
@@ -418,16 +441,21 @@ impl<'a> Controller<'a> {
                 // handled by caller to exit
             }
             (KeyCode::Char('l'), KeyModifiers::NONE) => self.enter_mode_d(),
-            (KeyCode::Char('1'), KeyModifiers::NONE) => self.set_mode(ComparisonMode::WorkingVsHead),
+            (KeyCode::Char('1'), KeyModifiers::NONE) => {
+                self.set_mode(ComparisonMode::WorkingVsHead)
+            }
             (KeyCode::Char('2'), KeyModifiers::NONE) => self.set_mode(ComparisonMode::StagedVsHead),
-            (KeyCode::Char('3'), KeyModifiers::NONE) => self.set_mode(ComparisonMode::StagedVsWorking),
+            (KeyCode::Char('3'), KeyModifiers::NONE) => {
+                self.set_mode(ComparisonMode::StagedVsWorking)
+            }
             (KeyCode::Char('4'), KeyModifiers::NONE) => self.enter_mode_d(),
             (KeyCode::Char('r'), KeyModifiers::NONE) => {
                 let _ = self.reload(true);
             }
             (KeyCode::Char('/'), KeyModifiers::NONE) => {
+                self.filter_restore = Some(self.selected_path());
                 self.filter = Some(String::new());
-                self.cursor = 0;
+                self.preview_first_filtered_file();
             }
             (KeyCode::Char('?'), KeyModifiers::NONE) => {
                 self.overlay = Some(Overlay::Help);
@@ -444,6 +472,7 @@ impl<'a> Controller<'a> {
             (KeyCode::Char('m'), KeyModifiers::NONE) => self.jump_hunk(-1),
             (KeyCode::Char('z'), KeyModifiers::NONE) => {
                 self.fold_unchanged = !self.fold_unchanged;
+                self.keep_cursor_visible();
             }
             (KeyCode::Char('w'), KeyModifiers::NONE) => self.toggle_ignore_whitespace(),
             (KeyCode::Char('g'), KeyModifiers::NONE) => {
@@ -492,7 +521,11 @@ impl<'a> Controller<'a> {
         let page = self.commit_preview_viewport.max(1);
         let max_scroll = self.commit_preview_max_scroll;
         let action = match &mut self.overlay {
-            Some(Overlay::CommitPicker { commits, cursor, preview_scroll }) => match key.code {
+            Some(Overlay::CommitPicker {
+                commits,
+                cursor,
+                preview_scroll,
+            }) => match key.code {
                 KeyCode::Up => {
                     if *cursor > 0 {
                         *cursor -= 1;
@@ -532,6 +565,7 @@ impl<'a> Controller<'a> {
             self.mode = ComparisonMode::CommitVsHead;
             self.overlay = None;
             self.filter = None;
+            self.filter_restore = None;
             // remember the chosen commit so `l` can re-enter this comparison
             let idx = self.mode_index(ComparisonMode::CommitVsHead);
             self.mode_state[idx].selected_commit = self.selected_commit.clone();
@@ -544,7 +578,10 @@ impl<'a> Controller<'a> {
     /// Fetch and cache the full message of the commit under the picker cursor,
     /// so the preview pane always has something to show.
     fn fetch_commit_preview(&mut self) {
-        if let Some(Overlay::CommitPicker { commits, cursor, .. }) = &self.overlay {
+        if let Some(Overlay::CommitPicker {
+            commits, cursor, ..
+        }) = &self.overlay
+        {
             let entry = commits.get(*cursor).cloned();
             if let Some(entry) = entry
                 && !self.commit_messages.contains_key(&entry.short_hash)
@@ -558,9 +595,10 @@ impl<'a> Controller<'a> {
         }
     }
 
-    /// Enter mode D (HEAD ↔ selected commit). Re-uses the last selected commit
+    /// Enter mode D (selected commit → HEAD). Re-uses the last selected commit
     /// if one exists; otherwise opens the commit picker.
     fn enter_mode_d(&mut self) {
+        self.has_commits = self.facade.has_commits();
         let idx = self.mode_index(ComparisonMode::CommitVsHead);
         let has_saved = self.mode_state[idx].selected_commit.is_some();
         if self.mode != ComparisonMode::CommitVsHead && has_saved {
@@ -568,6 +606,7 @@ impl<'a> Controller<'a> {
             self.mode = ComparisonMode::CommitVsHead;
             self.selected_commit = self.mode_state[idx].selected_commit.clone();
             self.filter = None;
+            self.filter_restore = None;
             let _ = self.reload(false);
             self.restore_mode_nav(idx);
         } else if self.has_commits {
@@ -580,10 +619,14 @@ impl<'a> Controller<'a> {
                     });
                     self.fetch_commit_preview();
                 }
-                Err(e) => self.status = format!("加载 commit 失败: {}", e),
+                Err(e) => {
+                    self.status = format!("加载 commit 失败: {}", e);
+                    self.status_is_error = true;
+                }
             }
         } else {
             self.status = "仓库还没有 commit".into();
+            self.status_is_error = true;
         }
     }
 
@@ -594,8 +637,11 @@ impl<'a> Controller<'a> {
         // save the current mode's navigation state
         self.save_mode_state();
         self.mode = mode;
-        self.selected_commit = self.mode_state[self.mode_index(mode)].selected_commit.clone();
+        self.selected_commit = self.mode_state[self.mode_index(mode)]
+            .selected_commit
+            .clone();
         self.filter = None;
+        self.filter_restore = None;
         let idx = self.mode_index(mode);
         // reload to load the target mode's file set, then restore its state
         let _ = self.reload(false);
@@ -640,7 +686,10 @@ impl<'a> Controller<'a> {
 
     fn expand_dir(&mut self) {
         let rows = self.visible_rows();
-        if let Some(VisibleRow::Dir { path, depth: 1.., .. }) = rows.get(self.cursor) {
+        if let Some(VisibleRow::Dir {
+            path, depth: 1.., ..
+        }) = rows.get(self.cursor)
+        {
             self.collapsed.remove(path);
         }
     }
@@ -700,6 +749,7 @@ impl<'a> Controller<'a> {
         } else {
             "忽略空白: 关".into()
         };
+        self.status_is_error = false;
     }
 
     /// After the search buffer changes, jump the diff cursor to the first row
@@ -725,22 +775,59 @@ impl<'a> Controller<'a> {
         }
     }
 
+    /// While the filter input changes, select the first matching file so the
+    /// diff pane previews it immediately instead of going blank on the root row.
+    fn preview_first_filtered_file(&mut self) {
+        let target = self.visible_rows().iter().find_map(|r| match r {
+            VisibleRow::File { file, .. } => Some(file.path.clone()),
+            _ => None,
+        });
+        if let Some(path) = target {
+            self.restore_selection(Some(&path));
+        } else {
+            self.cursor = 0;
+            self.list_scroll = 0;
+        }
+        self.load_diff();
+    }
+
+    /// Row index for a line number typed with `g`. Uses the 变更侧 when it has
+    /// content, otherwise the 原始侧 (e.g. a deleted file).
+    fn row_for_line(&self, line: usize) -> usize {
+        let use_changed = self.diff_rows.iter().any(|r| r.changed.is_some());
+        self.diff_rows
+            .iter()
+            .position(|row| {
+                let cell = if use_changed {
+                    row.changed.as_ref()
+                } else {
+                    row.original.as_ref()
+                };
+                cell.is_some_and(|c| c.num >= line as u64)
+            })
+            .unwrap_or(self.diff_rows.len() - 1)
+    }
+
     fn cycle_sort(&mut self) {
+        let prev = self.selected_path();
         self.sort = match self.sort {
             SortMode::Path => SortMode::Status,
             SortMode::Status => SortMode::Added,
             SortMode::Added => SortMode::Path,
         };
         self.rebuild_tree();
+        if !self.restore_selection(prev.as_deref()) {
+            self.cursor = 0;
+            self.list_scroll = 0;
+        }
+        // keep the same file selected across the reorder and refresh its diff
+        self.load_diff();
         self.status = match self.sort {
             SortMode::Path => "排序: 路径".into(),
             SortMode::Status => "排序: 状态".into(),
             SortMode::Added => "排序: 增行数".into(),
         };
-        // sorting reorders the list, so the row under the cursor may be a
-        // different file — reload the diff to match the new selection instead
-        // of leaving the previous file's content on the panel
-        self.load_diff();
+        self.status_is_error = false;
     }
 
     /// Rebuild the cached tree from the current files, wrapped under a root
@@ -764,6 +851,12 @@ impl<'a> Controller<'a> {
             if path != root {
                 self.collapsed.insert(path);
             }
+        }
+        // collapsing can hide the selected file; clamp to a real row before
+        // reloading the diff so the panel never keeps a hidden file
+        let len = self.visible_rows().len();
+        if self.cursor >= len {
+            self.cursor = len.saturating_sub(1);
         }
         self.load_diff();
     }
@@ -815,18 +908,79 @@ impl<'a> Controller<'a> {
         self.diff_rows
             .get(idx)
             .map(|r| {
-                r.original.as_ref().map(|c| c.kind == LineKind::Equal).unwrap_or(false)
-                    && r.changed.as_ref().map(|c| c.kind == LineKind::Equal).unwrap_or(false)
+                r.original
+                    .as_ref()
+                    .map(|c| c.kind == LineKind::Equal)
+                    .unwrap_or(false)
+                    && r.changed
+                        .as_ref()
+                        .map(|c| c.kind == LineKind::Equal)
+                        .unwrap_or(false)
             })
             .unwrap_or(false)
     }
 
+    /// The diff rows after folding long unchanged runs, in screen order. Both
+    /// the renderer and navigation use this one projection so the viewport,
+    /// cursor visibility and scrollbar agree about what is on screen.
+    pub fn projected_rows(&self) -> Vec<ProjectedRow> {
+        projected_rows(&self.diff_rows, self.fold_unchanged, self.diff_cursor)
+    }
+
+    /// `(total_screen_rows, screen_start)` for the shared diff scrollbar.
+    pub fn projected_metrics(&self) -> (usize, usize) {
+        let projected = self.projected_rows();
+        let start = projected
+            .iter()
+            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_vscroll))
+            .or_else(|| {
+                projected
+                    .iter()
+                    .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= self.diff_vscroll))
+            })
+            .unwrap_or(0);
+        (projected.len(), start)
+    }
+
     fn keep_cursor_visible(&mut self) {
+        if self.diff_rows.is_empty() {
+            return;
+        }
+        let projected = self.projected_rows();
+        // Folding can hide the raw row the scroll offset points at; snap it to
+        // the nearest visible content row first.
+        let start_screen = projected
+            .iter()
+            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_vscroll))
+            .or_else(|| {
+                projected
+                    .iter()
+                    .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= self.diff_vscroll))
+            })
+            .unwrap_or(0);
+        if let Some(ProjectedRow::Content(i)) = projected.get(start_screen) {
+            self.diff_vscroll = *i;
+        }
+        let Some(cursor_screen) = projected
+            .iter()
+            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_cursor))
+        else {
+            return;
+        };
         let viewport = self.diff_viewport.max(1);
-        if self.diff_cursor < self.diff_vscroll {
+        if cursor_screen < start_screen {
             self.diff_vscroll = self.diff_cursor;
-        } else if self.diff_cursor >= self.diff_vscroll + viewport {
-            self.diff_vscroll = self.diff_cursor + 1 - viewport;
+        } else if cursor_screen >= start_screen + viewport {
+            let target_screen = cursor_screen + 1 - viewport;
+            let target = projected[..=target_screen]
+                .iter()
+                .rev()
+                .find_map(|r| match r {
+                    ProjectedRow::Content(i) => Some(*i),
+                    ProjectedRow::Fold { .. } => None,
+                })
+                .unwrap_or(self.diff_cursor);
+            self.diff_vscroll = target;
         }
     }
 
@@ -847,7 +1001,12 @@ impl<'a> Controller<'a> {
         let target = if dir > 0 {
             starts.iter().find(|&&s| s > cur).copied().unwrap_or(cur)
         } else {
-            starts.iter().rev().find(|&&s| s < cur).copied().unwrap_or(cur)
+            starts
+                .iter()
+                .rev()
+                .find(|&&s| s < cur)
+                .copied()
+                .unwrap_or(cur)
         };
         // hunk navigation targets the diff panel: bring focus there so the
         // cursor highlight is visible even when navigating from the file list
@@ -877,14 +1036,18 @@ impl<'a> Controller<'a> {
                         if let Some(commit) = &self.selected_commit {
                             self.facade.file_sides_between(commit, &file)
                         } else {
-                            Ok(crate::model::FileSides { original: None, changed: None })
+                            Ok(crate::model::FileSides {
+                                original: None,
+                                changed: None,
+                            })
                         }
                     }
                     _ => self.facade.file_sides(self.mode, &file),
                 };
                 match sides {
                     Ok(sides) => {
-                        let big = sides.original.as_deref().map(line_count).unwrap_or(0) > LINE_LIMIT
+                        let big = sides.original.as_deref().map(line_count).unwrap_or(0)
+                            > LINE_LIMIT
                             || sides.changed.as_deref().map(line_count).unwrap_or(0) > LINE_LIMIT;
                         self.diff_rows = if file.is_binary {
                             Vec::new()
@@ -901,17 +1064,29 @@ impl<'a> Controller<'a> {
                         self.diff_vscroll = 0;
                         self.diff_hscroll = 0;
                         self.diff_cursor = 0;
+                        self.status.clear();
+                        self.status_is_error = false;
                         self.sync_hunk_idx();
                     }
                     Err(e) => {
                         self.status = format!("加载对比失败: {}", e);
+                        self.status_is_error = true;
                         self.diff_file = None;
+                        self.diff_rows.clear();
+                        self.diff_cursor = 0;
+                        self.diff_vscroll = 0;
+                        self.diff_hscroll = 0;
                     }
                 }
             }
             None => {
                 self.diff_file = None;
                 self.diff_rows = Vec::new();
+                self.diff_cursor = 0;
+                self.diff_vscroll = 0;
+                self.diff_hscroll = 0;
+                self.status.clear();
+                self.status_is_error = false;
             }
         }
     }
@@ -919,7 +1094,13 @@ impl<'a> Controller<'a> {
     /// Sets the viewport sizes computed from the rendered areas. Navigation
     /// clamps read these; render calls this once per frame so the controller
     /// stays pure (no render side-effects).
-    pub fn update_viewports(&mut self, list_height: usize, diff_height: usize, diff_width: usize, max_line_w: usize) {
+    pub fn update_viewports(
+        &mut self,
+        list_height: usize,
+        diff_height: usize,
+        diff_width: usize,
+        max_line_w: usize,
+    ) {
         self.list_viewport = list_height;
         self.diff_viewport = diff_height;
         self.diff_hviewport = diff_width;
@@ -936,6 +1117,49 @@ pub fn line_count(content: &[u8]) -> usize {
     content.iter().filter(|&&b| b == b'\n').count() + 1
 }
 
+/// Folder a row list for display: long runs of unchanged rows collapse to
+/// `first`, `⋯ N`, `last`, unless the cursor sits inside the run.
+fn projected_rows(rows: &[AlignedRow], fold: bool, cursor: usize) -> Vec<ProjectedRow> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        if fold && is_unchanged(&rows[i]) {
+            let start = i;
+            while i < rows.len() && is_unchanged(&rows[i]) {
+                i += 1;
+            }
+            let end = i;
+            let len = end - start;
+            let cursor_in_run = cursor >= start && cursor < end;
+            if len > FOLD_MIN && !cursor_in_run {
+                out.push(ProjectedRow::Content(start));
+                out.push(ProjectedRow::Fold { hidden: len - 2 });
+                out.push(ProjectedRow::Content(end - 1));
+                continue;
+            }
+            for idx in start..end {
+                out.push(ProjectedRow::Content(idx));
+            }
+        } else {
+            out.push(ProjectedRow::Content(i));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_unchanged(row: &AlignedRow) -> bool {
+    row.original
+        .as_ref()
+        .map(|c| c.kind == LineKind::Equal)
+        .unwrap_or(false)
+        && row
+            .changed
+            .as_ref()
+            .map(|c| c.kind == LineKind::Equal)
+            .unwrap_or(false)
+}
+
 /// Whether either side of a diff row contains the (lowercased) query.
 fn row_matches(row: &AlignedRow, query: &str) -> bool {
     row.original
@@ -947,4 +1171,99 @@ fn row_matches(row: &AlignedRow, query: &str) -> bool {
             .as_ref()
             .map(|c| c.text.to_lowercase().contains(query))
             .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::Cell;
+
+    fn equal_row(n: u64) -> AlignedRow {
+        AlignedRow {
+            original: Some(Cell {
+                num: n,
+                text: format!("line {n}"),
+                kind: LineKind::Equal,
+                inline: None,
+            }),
+            changed: Some(Cell {
+                num: n,
+                text: format!("line {n}"),
+                kind: LineKind::Equal,
+                inline: None,
+            }),
+        }
+    }
+
+    fn changed_row(n: u64) -> AlignedRow {
+        AlignedRow {
+            original: Some(Cell {
+                num: n,
+                text: "old".into(),
+                kind: LineKind::Delete,
+                inline: None,
+            }),
+            changed: Some(Cell {
+                num: n,
+                text: "new".into(),
+                kind: LineKind::Insert,
+                inline: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn projection_folds_long_unchanged_runs() {
+        let mut rows: Vec<AlignedRow> = (1..=5).map(equal_row).collect();
+        rows.push(changed_row(6));
+        rows.extend((7..=18).map(equal_row));
+        let projected = projected_rows(&rows, true, 0);
+        // first short run stays expanded; the 12-line run folds to first + marker + last
+        assert_eq!(
+            projected,
+            vec![
+                ProjectedRow::Content(0),
+                ProjectedRow::Content(1),
+                ProjectedRow::Content(2),
+                ProjectedRow::Content(3),
+                ProjectedRow::Content(4),
+                ProjectedRow::Content(5),
+                ProjectedRow::Content(6),
+                ProjectedRow::Fold { hidden: 10 },
+                ProjectedRow::Content(17),
+            ]
+        );
+    }
+
+    #[test]
+    fn projection_keeps_the_cursor_run_expanded() {
+        let mut rows: Vec<AlignedRow> = (1..=5).map(equal_row).collect();
+        rows.push(changed_row(6));
+        rows.extend((7..=18).map(equal_row));
+        let projected = projected_rows(&rows, true, 10);
+        assert!(
+            projected.contains(&ProjectedRow::Content(10)),
+            "the run containing the cursor must stay expanded"
+        );
+        assert!(
+            !projected
+                .iter()
+                .any(|r| matches!(r, ProjectedRow::Fold { .. })),
+            "no fold marker while the cursor is inside the run"
+        );
+    }
+
+    #[test]
+    fn projection_without_folding_is_identity() {
+        let rows = vec![equal_row(1), changed_row(2), equal_row(3)];
+        let projected = projected_rows(&rows, false, 0);
+        assert_eq!(
+            projected,
+            vec![
+                ProjectedRow::Content(0),
+                ProjectedRow::Content(1),
+                ProjectedRow::Content(2),
+            ]
+        );
+    }
 }

@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use git_diff::git::{GitFacade, GitRunner};
 use git_diff::tui::App;
 use ratatui::Terminal;
@@ -56,12 +54,9 @@ fn file_list_keeps_a_fixed_width_when_dragged() {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     draw(&mut app, &mut terminal);
 
-    // fixed 44-column list: its right border is at x=43, the diff starts at 44
+    // fixed 44-column list: its right seam is at x=43, the diff starts at 44
     let before = border_columns(&terminal, 10);
-    assert!(
-        before.contains(&43) && before.contains(&44),
-        "initial seams: {before:?}"
-    );
+    assert!(before.contains(&43), "initial seams: {before:?}");
 
     // pressing the list's right edge must focus the list, not start a resize,
     // and dragging right must leave the pane width untouched
@@ -71,10 +66,7 @@ fn file_list_keeps_a_fixed_width_when_dragged() {
     draw(&mut app, &mut terminal);
 
     let after = border_columns(&terminal, 10);
-    assert!(
-        after.contains(&43) && after.contains(&44),
-        "list width must stay fixed: {after:?}"
-    );
+    assert!(after.contains(&43), "list width must stay fixed: {after:?}");
     assert!(
         !after.contains(&59) && !after.contains(&60),
         "no seam at the drag target: {after:?}"
@@ -88,12 +80,9 @@ fn dragging_diff_divider_moves_the_inner_seam() {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     draw(&mut app, &mut terminal);
 
-    // fixed 44-wide list, diff area 56 wide split 50/50 -> inner seam at 71/72
+    // fixed 44-wide list, diff area 56 wide split 50/50 -> inner seam at x=72
     let before = border_columns(&terminal, 10);
-    assert!(
-        before.contains(&71) && before.contains(&72),
-        "initial seams: {before:?}"
-    );
+    assert!(before.contains(&72), "initial seams: {before:?}");
 
     assert!(app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 72, 10)));
     assert!(app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 90, 10)));
@@ -107,7 +96,7 @@ fn dragging_diff_divider_moves_the_inner_seam() {
         "inner seam should move right: {after:?}"
     );
     assert!(
-        !after.contains(&71),
+        !after.contains(&72),
         "old seam column must be inside the pane now: {after:?}"
     );
 }
@@ -126,12 +115,9 @@ fn diff_divider_drag_clamps_to_keep_both_panes_usable() {
 
     // clamped to DIFF_MIN_PCT = 20 -> both panes stay usable, list untouched
     let bars = border_columns(&terminal, 10);
+    assert!(bars.contains(&43), "list stays fixed: {bars:?}");
     assert!(
-        bars.contains(&43) && bars.contains(&44),
-        "list stays fixed: {bars:?}"
-    );
-    assert!(
-        bars.contains(&54) || bars.contains(&55),
+        bars.contains(&55) || bars.contains(&56),
         "diff divider should clamp at 20%: {bars:?}"
     );
 }
@@ -155,9 +141,9 @@ fn b_toggles_the_file_list_sidebar() {
     draw(&mut app, &mut terminal);
     let hidden = border_columns(&terminal, 10);
     assert!(!hidden.contains(&43), "list must be gone: {hidden:?}");
-    // full-width diff split 50/50 -> seams at 0/49 and 50/99
+    // full-width diff split 50/50 -> a single seam at x=50
     assert!(
-        hidden.contains(&49) && hidden.contains(&50),
+        hidden.contains(&50),
         "diff should span the whole width: {hidden:?}"
     );
 
@@ -165,8 +151,5 @@ fn b_toggles_the_file_list_sidebar() {
     assert!(app.ctrl().sidebar_visible);
     draw(&mut app, &mut terminal);
     let shown = border_columns(&terminal, 10);
-    assert!(
-        shown.contains(&43) && shown.contains(&44),
-        "list should come back: {shown:?}"
-    );
+    assert!(shown.contains(&43), "list should come back: {shown:?}");
 }

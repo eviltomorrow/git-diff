@@ -45,15 +45,22 @@ fn list_right_border(terminal: &Terminal<TestBackend>) -> u16 {
         .unwrap_or(buf.area.width)
 }
 
-/// The first file row (the root directory sits one row above it).
+/// The first file row (the root directory sits above it). Layout changed from
+/// bordered panes to a borderless sidebar, so find the row by content instead
+/// of hard-coding a screen row.
 fn list_row_text(terminal: &Terminal<TestBackend>) -> String {
     let buf = terminal.backend().buffer();
     let right = list_right_border(terminal);
-    (1..right)
-        .filter_map(|x| buf.cell((x, 6)).map(|c| c.symbol().to_string()))
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    (2..buf.area.height)
+        .find_map(|y| {
+            let text = (1..right)
+                .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                .collect::<String>()
+                .trim_end()
+                .to_string();
+            text.contains("hello.rs").then_some(text)
+        })
+        .unwrap_or_default()
 }
 
 #[test]

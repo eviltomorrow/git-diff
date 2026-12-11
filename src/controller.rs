@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::align::{AlignedRow, LineKind, align_rows, hunk_index, hunk_starts, plain_rows};
+use crate::align::{AlignedRow, align_rows, fold_runs, hunk_index, hunk_starts, plain_rows};
 use crate::git::GitFacade;
 use crate::model::{ChangedFile, CommitEntry, ComparisonMode};
 use crate::tree::{self, SortMode, TreeNode, VisibleRow};
@@ -51,6 +51,7 @@ pub struct ModeState {
     diff_vscroll: usize,
     diff_hscroll: usize,
     diff_cursor: usize,
+    fold_unchanged: bool,
 }
 
 impl ModeState {
@@ -67,6 +68,7 @@ impl ModeState {
             diff_vscroll: ctrl.diff_vscroll,
             diff_hscroll: ctrl.diff_hscroll,
             diff_cursor: ctrl.diff_cursor,
+            fold_unchanged: ctrl.fold_unchanged,
         }
     }
 
@@ -86,6 +88,7 @@ impl ModeState {
         ctrl.diff_vscroll = self.diff_vscroll;
         ctrl.diff_hscroll = self.diff_hscroll;
         ctrl.diff_cursor = self.diff_cursor;
+        ctrl.fold_unchanged = self.fold_unchanged;
     }
 }
 
@@ -110,6 +113,9 @@ pub struct Controller<'a> {
     pub diff_hscroll: usize,
     pub diff_cursor: usize,
     pub fold_unchanged: bool,
+    /// Unchanged runs (keyed by their raw start row) that were explicitly
+    /// revealed while global folding is on, e.g. by `g` or diff search.
+    expanded_runs: HashSet<usize>,
     pub hunk_idx: usize,
     pub hunk_count: usize,
     pub filter: Option<String>,
@@ -177,6 +183,7 @@ impl<'a> Controller<'a> {
             diff_hscroll: 0,
             diff_cursor: 0,
             fold_unchanged: false,
+            expanded_runs: HashSet::new(),
             hunk_idx: 0,
             hunk_count: 0,
             filter: None,
@@ -400,6 +407,7 @@ impl<'a> Controller<'a> {
                     let line: usize = self.goto.take().unwrap().parse().unwrap_or(0);
                     if line > 0 && !self.diff_rows.is_empty() {
                         self.diff_cursor = self.row_for_line(line);
+                        self.reveal_diff_row(self.diff_cursor);
                         self.focus = Focus::Diff;
                         self.keep_cursor_visible();
                         self.sync_hunk_idx();
@@ -472,7 +480,12 @@ impl<'a> Controller<'a> {
             (KeyCode::Char('m'), KeyModifiers::NONE) => self.jump_hunk(-1),
             (KeyCode::Char('z'), KeyModifiers::NONE) => {
                 self.fold_unchanged = !self.fold_unchanged;
+                // A fresh fold state starts with every long run collapsed;
+                // per-run reveals from `g`/search don't outlive a `z`.
+                self.expanded_runs.clear();
+                self.snap_diff_cursor_visible();
                 self.keep_cursor_visible();
+                self.sync_hunk_idx();
             }
             (KeyCode::Char('w'), KeyModifiers::NONE) => self.toggle_ignore_whitespace(),
             (KeyCode::Char('g'), KeyModifiers::NONE) => {
@@ -767,6 +780,9 @@ impl<'a> Controller<'a> {
             let idx = (start + offset) % len;
             if row_matches(&self.diff_rows[idx], &query) {
                 self.diff_cursor = idx;
+                // A match may sit inside a collapsed run; reveal that run so
+                // the cursor can actually land on the matching line.
+                self.reveal_diff_row(idx);
                 self.focus = Focus::Diff;
                 self.keep_cursor_visible();
                 self.sync_hunk_idx();
@@ -878,10 +894,26 @@ impl<'a> Controller<'a> {
         if self.diff_rows.is_empty() {
             return;
         }
-        let len = self.diff_rows.len() as isize;
-        let new = (self.diff_cursor as isize + delta).clamp(0, len - 1) as usize;
-        if new != self.diff_cursor {
-            self.diff_cursor = new;
+        let projected = self.projected_rows();
+        let Some(screen) = screen_of(&projected, self.diff_cursor) else {
+            // A stale raw index must never strand the cursor inside a fold.
+            self.snap_diff_cursor_visible();
+            return;
+        };
+        // Step in *screen* rows, so a collapsed run counts for what the user
+        // actually sees. Fold markers are decoration, not selectable lines:
+        // skip them in the direction of travel.
+        let target = (screen as isize + delta).clamp(0, projected.len() as isize - 1) as usize;
+        let next = if delta >= 0 {
+            projected[target..].iter().find_map(content_row)
+        } else {
+            projected[..=target].iter().rev().find_map(content_row)
+        };
+        let Some(next) = next else {
+            return;
+        };
+        if next != self.diff_cursor {
+            self.diff_cursor = next;
         }
         self.keep_cursor_visible();
         self.sync_hunk_idx();
@@ -904,42 +936,49 @@ impl<'a> Controller<'a> {
         self.move_cursor(rows);
     }
 
-    pub fn is_unchanged_row(&self, idx: usize) -> bool {
-        self.diff_rows
-            .get(idx)
-            .map(|r| {
-                r.original
-                    .as_ref()
-                    .map(|c| c.kind == LineKind::Equal)
-                    .unwrap_or(false)
-                    && r.changed
-                        .as_ref()
-                        .map(|c| c.kind == LineKind::Equal)
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false)
+    /// Reveal the folded run containing `raw`, if any, so an explicit jump
+    /// (`g`, diff search) can land on a line that global folding hides.
+    fn reveal_diff_row(&mut self, raw: usize) {
+        if !self.fold_unchanged {
+            return;
+        }
+        for run in fold_runs(&self.diff_rows) {
+            if run.end - run.start > FOLD_MIN && raw > run.start && raw + 1 < run.end {
+                self.expanded_runs.insert(run.start);
+            }
+        }
+    }
+
+    /// Move the cursor to the nearest visible content row when folding hides
+    /// its current raw row.
+    fn snap_diff_cursor_visible(&mut self) {
+        let projected = self.projected_rows();
+        if screen_of(&projected, self.diff_cursor).is_some() {
+            return;
+        }
+        if let Some(nearest) = projected
+            .iter()
+            .filter_map(content_row)
+            .min_by_key(|i| i.abs_diff(self.diff_cursor))
+        {
+            self.diff_cursor = nearest;
+        }
     }
 
     /// The diff rows after folding long unchanged runs, in screen order. Both
     /// the renderer and navigation use this one projection so the viewport,
     /// cursor visibility and scrollbar agree about what is on screen.
     pub fn projected_rows(&self) -> Vec<ProjectedRow> {
-        projected_rows(&self.diff_rows, self.fold_unchanged, self.diff_cursor)
+        projected_rows(&self.diff_rows, self.fold_unchanged, &self.expanded_runs)
     }
 
     /// `(total_screen_rows, screen_start)` for the shared diff scrollbar.
+    /// `diff_vscroll` is a screen-row offset, the same units navigation and
+    /// the renderer use, so folding can never desynchronise the three.
     pub fn projected_metrics(&self) -> (usize, usize) {
         let projected = self.projected_rows();
-        let start = projected
-            .iter()
-            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_vscroll))
-            .or_else(|| {
-                projected
-                    .iter()
-                    .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= self.diff_vscroll))
-            })
-            .unwrap_or(0);
-        (projected.len(), start)
+        let max_start = projected.len().saturating_sub(self.diff_viewport.max(1));
+        (projected.len(), self.diff_vscroll.min(max_start))
     }
 
     fn keep_cursor_visible(&mut self) {
@@ -947,41 +986,18 @@ impl<'a> Controller<'a> {
             return;
         }
         let projected = self.projected_rows();
-        // Folding can hide the raw row the scroll offset points at; snap it to
-        // the nearest visible content row first.
-        let start_screen = projected
-            .iter()
-            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_vscroll))
-            .or_else(|| {
-                projected
-                    .iter()
-                    .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= self.diff_vscroll))
-            })
-            .unwrap_or(0);
-        if let Some(ProjectedRow::Content(i)) = projected.get(start_screen) {
-            self.diff_vscroll = *i;
-        }
-        let Some(cursor_screen) = projected
-            .iter()
-            .position(|r| matches!(r, ProjectedRow::Content(i) if *i == self.diff_cursor))
-        else {
+        let Some(cursor_screen) = screen_of(&projected, self.diff_cursor) else {
             return;
         };
         let viewport = self.diff_viewport.max(1);
-        if cursor_screen < start_screen {
-            self.diff_vscroll = self.diff_cursor;
-        } else if cursor_screen >= start_screen + viewport {
-            let target_screen = cursor_screen + 1 - viewport;
-            let target = projected[..=target_screen]
-                .iter()
-                .rev()
-                .find_map(|r| match r {
-                    ProjectedRow::Content(i) => Some(*i),
-                    ProjectedRow::Fold { .. } => None,
-                })
-                .unwrap_or(self.diff_cursor);
-            self.diff_vscroll = target;
+        let max_start = projected.len().saturating_sub(viewport);
+        let mut start = self.diff_vscroll.min(max_start);
+        if cursor_screen < start {
+            start = cursor_screen;
+        } else if cursor_screen >= start + viewport {
+            start = cursor_screen + 1 - viewport;
         }
+        self.diff_vscroll = start.min(max_start);
     }
 
     fn scroll_horizontal(&mut self, delta: isize) {
@@ -1025,6 +1041,8 @@ impl<'a> Controller<'a> {
     }
 
     fn load_diff(&mut self) {
+        // Run starts are raw row indexes; they are meaningless for a new diff.
+        self.expanded_runs.clear();
         let file: Option<ChangedFile> = match self.visible_rows().get(self.cursor).cloned() {
             Some(VisibleRow::File { file, .. }) => Some(file),
             _ => None,
@@ -1117,47 +1135,56 @@ pub fn line_count(content: &[u8]) -> usize {
     content.iter().filter(|&&b| b == b'\n').count() + 1
 }
 
-/// Folder a row list for display: long runs of unchanged rows collapse to
-/// `first`, `⋯ N`, `last`, unless the cursor sits inside the run.
-fn projected_rows(rows: &[AlignedRow], fold: bool, cursor: usize) -> Vec<ProjectedRow> {
+/// Fold a row list for display: long runs of unchanged rows collapse to
+/// `first`, `⋯ N`, `last`. Folding is independent of the cursor so `z` always
+/// has a visible effect, and navigation can skip collapsed runs instead of
+/// re-expanding them.
+fn projected_rows(
+    rows: &[AlignedRow],
+    fold: bool,
+    expanded_runs: &HashSet<usize>,
+) -> Vec<ProjectedRow> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < rows.len() {
-        if fold && is_unchanged(&rows[i]) {
-            let start = i;
-            while i < rows.len() && is_unchanged(&rows[i]) {
-                i += 1;
+    let mut next = 0;
+    if fold {
+        for run in fold_runs(rows) {
+            while next < run.start {
+                out.push(ProjectedRow::Content(next));
+                next += 1;
             }
-            let end = i;
-            let len = end - start;
-            let cursor_in_run = cursor >= start && cursor < end;
-            if len > FOLD_MIN && !cursor_in_run {
-                out.push(ProjectedRow::Content(start));
+            let len = run.end - run.start;
+            if len > FOLD_MIN && !expanded_runs.contains(&run.start) {
+                out.push(ProjectedRow::Content(run.start));
                 out.push(ProjectedRow::Fold { hidden: len - 2 });
-                out.push(ProjectedRow::Content(end - 1));
-                continue;
+                out.push(ProjectedRow::Content(run.end - 1));
+            } else {
+                for idx in run.start..run.end {
+                    out.push(ProjectedRow::Content(idx));
+                }
             }
-            for idx in start..end {
-                out.push(ProjectedRow::Content(idx));
-            }
-        } else {
-            out.push(ProjectedRow::Content(i));
-            i += 1;
+            next = run.end;
         }
+    }
+    while next < rows.len() {
+        out.push(ProjectedRow::Content(next));
+        next += 1;
     }
     out
 }
 
-fn is_unchanged(row: &AlignedRow) -> bool {
-    row.original
-        .as_ref()
-        .map(|c| c.kind == LineKind::Equal)
-        .unwrap_or(false)
-        && row
-            .changed
-            .as_ref()
-            .map(|c| c.kind == LineKind::Equal)
-            .unwrap_or(false)
+/// Raw row behind a projected row, or `None` for a fold marker.
+fn content_row(row: &ProjectedRow) -> Option<usize> {
+    match row {
+        ProjectedRow::Content(i) => Some(*i),
+        ProjectedRow::Fold { .. } => None,
+    }
+}
+
+/// Screen position of a raw row, if folding leaves it visible.
+fn screen_of(projected: &[ProjectedRow], raw: usize) -> Option<usize> {
+    projected
+        .iter()
+        .position(|r| *r == ProjectedRow::Content(raw))
 }
 
 /// Whether either side of a diff row contains the (lowercased) query.
@@ -1176,7 +1203,7 @@ fn row_matches(row: &AlignedRow, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::align::Cell;
+    use crate::align::{Cell, LineKind};
 
     fn equal_row(n: u64) -> AlignedRow {
         AlignedRow {
@@ -1217,7 +1244,7 @@ mod tests {
         let mut rows: Vec<AlignedRow> = (1..=5).map(equal_row).collect();
         rows.push(changed_row(6));
         rows.extend((7..=18).map(equal_row));
-        let projected = projected_rows(&rows, true, 0);
+        let projected = projected_rows(&rows, true, &HashSet::new());
         // first short run stays expanded; the 12-line run folds to first + marker + last
         assert_eq!(
             projected,
@@ -1236,27 +1263,26 @@ mod tests {
     }
 
     #[test]
-    fn projection_keeps_the_cursor_run_expanded() {
+    fn projection_respects_explicitly_revealed_runs() {
         let mut rows: Vec<AlignedRow> = (1..=5).map(equal_row).collect();
         rows.push(changed_row(6));
         rows.extend((7..=18).map(equal_row));
-        let projected = projected_rows(&rows, true, 10);
-        assert!(
-            projected.contains(&ProjectedRow::Content(10)),
-            "the run containing the cursor must stay expanded"
-        );
+        let mut expanded = HashSet::new();
+        expanded.insert(6); // raw start of the 12-line run
+        let projected = projected_rows(&rows, true, &expanded);
         assert!(
             !projected
                 .iter()
                 .any(|r| matches!(r, ProjectedRow::Fold { .. })),
-            "no fold marker while the cursor is inside the run"
+            "a revealed run must render all of its lines"
         );
+        assert!(projected.contains(&ProjectedRow::Content(10)));
     }
 
     #[test]
     fn projection_without_folding_is_identity() {
         let rows = vec![equal_row(1), changed_row(2), equal_row(3)];
-        let projected = projected_rows(&rows, false, 0);
+        let projected = projected_rows(&rows, false, &HashSet::new());
         assert_eq!(
             projected,
             vec![

@@ -1478,15 +1478,10 @@ fn render_diff_pane(
 ) {
     let projected = ctrl.projected_rows();
     let height = area.height as usize;
-    let start_screen = projected
-        .iter()
-        .position(|r| matches!(r, ProjectedRow::Content(i) if *i == ctrl.diff_vscroll))
-        .or_else(|| {
-            projected
-                .iter()
-                .position(|r| matches!(r, ProjectedRow::Content(i) if *i >= ctrl.diff_vscroll))
-        })
-        .unwrap_or(0);
+    // `diff_vscroll` is already a screen-row offset, shared with navigation.
+    // Clamp without mutating so a resize can't render past the end.
+    let max_start = projected.len().saturating_sub(height.max(1));
+    let start_screen = ctrl.diff_vscroll.min(max_start);
     for screen in 0..height {
         let Some(row) = projected.get(start_screen + screen) else {
             break;

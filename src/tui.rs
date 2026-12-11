@@ -1395,7 +1395,8 @@ fn render_commit_picker(
     const SCROLL_W: usize = 2;
     const MARKER_W: usize = 2;
     const HASH_W: usize = 9;
-    const DATE_W: usize = 11;
+    // `YYYY-MM-DD HH:MM:SS` is 19 columns; one extra keeps a gap before author
+    const DATE_W: usize = 20;
     const GAP: usize = 1;
     const MIN_PREVIEW_W: usize = 28;
 
@@ -1488,7 +1489,8 @@ fn render_commit_list(f: &mut Frame, rect: Rect, commits: &[CommitEntry], cursor
     const SCROLL_W: usize = 2;
     const MARKER_W: usize = 2;
     const HASH_W: usize = 9;
-    const DATE_W: usize = 11;
+    // `YYYY-MM-DD HH:MM:SS` is 19 columns; one extra keeps a gap before author
+    const DATE_W: usize = 20;
 
     let max_author = commits
         .iter()

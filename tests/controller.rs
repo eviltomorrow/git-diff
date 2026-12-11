@@ -18,7 +18,7 @@ impl GitRunner for FakeRunner {
             ["diff", "--numstat", "-M"] => Ok(String::new()),
             ["diff", "--name-status", "-M"] => Ok(String::new()),
             ["ls-files", "--others", "--exclude-standard"] => Ok(String::new()),
-            ["log", "-n", "200", "--pretty=format:%h|%s|%ad|%an|%D", "--date=short"] => Ok("abc1234|Add feature|2026-01-01|Alice|main\n".into()),
+            ["log", "-n", "200", "--pretty=format:%h|%s|%ad|%an|%D", "--date=format:%Y-%m-%d %H:%M:%S"] => Ok("abc1234|Add feature|2026-01-01 12:34:56|Alice|main\n".into()),
             ["show", "HEAD:main.rs"] => Ok("line1\nline2\nline3\n".into()),
             ["show", "HEAD:lib.rs"] => Ok("x\ny\n".into()),
             _ => Ok(String::new()),
@@ -157,8 +157,8 @@ fn commit_picker_pages_preview_and_clamps() {
             match args {
                 ["diff", "--numstat", "-M", "HEAD"] => Ok("1\t0\tmain.rs\n".into()),
                 ["diff", "--name-status", "-M", "HEAD"] => Ok("M\tmain.rs\n".into()),
-                ["log", "-n", "200", "--pretty=format:%h|%s|%ad|%an|%D", "--date=short"] => {
-                    Ok("aaa1111|First|2026-01-01|Alice|main\nbbb2222|Second|2026-01-02|Bob\n".into())
+                ["log", "-n", "200", "--pretty=format:%h|%s|%ad|%an|%D", "--date=format:%Y-%m-%d %H:%M:%S"] => {
+                    Ok("aaa1111|First|2026-01-01 12:00:00|Alice|main\nbbb2222|Second|2026-01-02 13:00:00|Bob\n".into())
                 }
                 _ => Ok(String::new()),
             }

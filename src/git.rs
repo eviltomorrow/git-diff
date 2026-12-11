@@ -313,7 +313,7 @@ impl<'a> GitFacade<'a> {
             "-n",
             "200",
             "--pretty=format:%h|%s|%ad|%an|%D",
-            "--date=short",
+            "--date=format:%Y-%m-%d %H:%M:%S",
         ])?;
         parse_log(&out)
     }
